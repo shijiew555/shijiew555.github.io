@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Programming Blackwell through Gluon: following the accumulator - Shijie (Jacob) Wang</title>
+<meta name="description" content="How data moves through an NVIDIA Blackwell GEMM, from TMA to tcgen05 MMA to Tensor Memory, and how each Gluon API maps to one hardware feature.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+  /* Figures: wide SVGs scroll inside their own box on phones, so the page never scrolls sideways. */
+  .post .svg-scroll { overflow-x: auto; }
+  .post .svg-scroll svg { display: block; width: 100%; min-width: 560px; height: auto; }
+  @media (max-width: 600px) { .post .svg-scroll::before { content: "Scroll the figure sideways \2192"; display: block; font-size: 13px; color: var(--muted); } }
+  .post svg text { font-family: var(--f-sans); font-size: 13px; fill: var(--fg); }
+  .post svg .tm { font-size: 12px; fill: var(--muted); }
+  .post svg .th { font-size: 14px; font-weight: 600; }
+  .post svg .code { font-family: var(--f-mono); font-size: 11.5px; fill: var(--accent); }
+  .post svg .mid { text-anchor: middle; }
+  .post svg .end { text-anchor: end; }
+  .post svg .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.2; }
+  .post svg .mem { fill: var(--accent-soft); stroke: var(--line); stroke-width: 1.2; }
+  .post svg .tile { fill: var(--panel); stroke: var(--accent); stroke-width: 1.4; }
+  .post svg .acc { fill: var(--warm-soft); stroke: var(--warm); stroke-width: 1.6; }
+  .post svg .acc0 { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.4; }
+  .post svg .tc { fill: var(--panel); stroke: var(--fg); stroke-width: 1.4; }
+  .post svg .arrow { fill: none; stroke: var(--muted); stroke-width: 1.6; marker-end: url(#bg-ah); }
+  .post svg .both { marker-start: url(#bg-ah-start); }
+  .post svg .limit { stroke: var(--danger); stroke-width: 1.6; stroke-dasharray: 5 4; }
+  .post svg .danger { fill: var(--danger); }
+  .post svg .accent { fill: var(--accent); }
+  .post svg .ah { fill: var(--muted); }
+  .post svg .ah-hot { fill: var(--accent); }
+  .post svg .f0 { fill: var(--accent); }
+  .post svg .f1 { fill: var(--warm); }
+  .post svg .f2 { fill: var(--slate); }
+  .post svg .tin { font-size: 11px; fill: var(--bg); text-anchor: middle; }
+  .post svg .sep { stroke: var(--line); stroke-width: 1; }
+
+  /* Step-through state, set by steps.js. Without JavaScript every element shows. */
+  .post .stepfig [data-on] { transition: opacity 0.45s ease; }
+  .post .stepfig .off { opacity: 0; }
+  .post .stepfig .arrow.hot { stroke: var(--accent); stroke-width: 2.4; stroke-dasharray: 7 5; animation: bg-march 0.8s linear infinite; marker-end: url(#bg-ah-hot); }
+  .post .stepfig .arrow.both.hot { marker-start: url(#bg-ah-hot-start); }
+  .post .stepfig rect.hot, .post .stepfig .hot rect { stroke: var(--fg); stroke-width: 2.4; }
+  .post .stepfig .bar rect { transition: transform 0.5s ease; transform-box: fill-box; transform-origin: left center; }
+  .post .stepfig .bar.off rect { transform: scaleX(0); }
+  @keyframes bg-march { to { stroke-dashoffset: -12; } }
+  .post .stepbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px; }
+  .post .stepbar button {
+    font: 14px var(--f-sans); color: var(--fg); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer;
+  }
+  .post .stepbar button:hover:not(:disabled) { border-color: var(--muted); }
+  .post .stepbar button:disabled { color: var(--muted); cursor: default; }
+  .post .stepcount { font: 13px var(--f-mono); color: var(--muted); margin-left: 4px; }
+  .post .steps { font-size: 15.5px; margin: 8px 0 0; padding-left: 22px; }
+  .post .stepfig.js .steps { list-style: none; padding-left: 0; min-height: 4.8em; }
+  .post .steps li { margin: 4px 0; }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Programming Blackwell through Gluon: following the accumulator</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <!-- Arrowheads shared by every figure on this page. -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+      <defs>
+        <marker id="bg-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="bg-ah-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="bg-ah-hot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="ah-hot" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="bg-ah-hot-start" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="ah-hot" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+    </svg>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#gluon">Gluon: the compiler stops guessing</a></li>
+        <li><a href="#path">The path of one output tile</a></li>
+        <li><a href="#hopper">Hopper: wgmma, accumulator in registers</a></li>
+        <li><a href="#blackwell">Blackwell: tcgen05, accumulator in Tensor Memory</a></li>
+        <li><a href="#registers">Why it matters: the register budget</a></li>
+        <li><a href="#ws">Warp specialization gets cheap</a></li>
+        <li><a href="#twocta">Two CTAs, one MMA</a></li>
+        <li><a href="#numbers">What the tutorials measured</a></li>
+        <li><a href="#limits">What I did not cover</a></li>
+      </ol>
+    </nav>
+
+    <p>
+      My goal in this post is to answer one question: where does the data of a matrix multiply live on an NVIDIA Blackwell GPU, and how does a kernel move it?
+      I answer it through <a href="https://github.com/triton-lang/triton/tree/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon">Gluon</a>, the lower-level dialect of Triton.
+      Gluon is useful for this, because almost every call in a Gluon kernel is the handle for one hardware feature.
+      If you read the calls in order, you read the data path.
+    </p>
+    <p>
+      The short version: on Hopper, the tensor core writes the accumulator into the registers of the 128 threads that issue the MMA.
+      On Blackwell (sm_100), the accumulator moves out of the register file into a new on-chip memory, Tensor Memory (TMEM).
+      One thread issues the MMA, and an mbarrier reports when it is done.
+      That one change explains most of what is new in a Blackwell GEMM: lower register pressure, larger tiles, cheap warp specialization, and the two-CTA MMA.
+    </p>
+    <div class="note">
+      Gluon is experimental, and its API changes often.
+      All code in this post is from the Triton repository at commit
+      <a href="https://github.com/triton-lang/triton/commit/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd"><code>24667335dc5a</code></a> (2026-11-24).
+      I trimmed excerpts with <code>...</code> marks and removed some comments, but I did not change any call.
+    </div>
+
+    <h2 id="gluon">Gluon: the compiler stops guessing</h2>
+    <p>
+      In Triton, you write tile math, and the compiler picks the layouts, allocates shared memory, inserts the async copies, and pipelines the loop.
+      The <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/01-intro.py">first Gluon tutorial</a> says it directly: in Gluon, "these details are exposed to the user."
+      You choose the layout of each tensor, you allocate shared memory and tensor memory, you issue each TMA copy, and you wait on each barrier.
+    </p>
+    <p>
+      This makes Gluon a good lens for hardware.
+      The table below is the map I use for the rest of the post.
+      The left column is the hardware feature (with its PTX name); the right column is the Gluon call that controls it.
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Hardware feature</th><th>Gluon handle</th></tr></thead>
+      <tbody>
+        <tr><td>TMA: bulk tensor copy, global &harr; shared</td><td><code>TensorDescriptor</code>, <code>tma.async_load</code>, <code>tma.async_store</code></td></tr>
+        <tr><td>mbarrier: async completion in shared memory</td><td><code>mbarrier.init</code>, <code>.expect</code>, <code>.wait</code>, <code>.arrive</code></td></tr>
+        <tr><td>Swizzled shared memory the tensor core can read</td><td><code>gl.NVMMASharedLayout</code></td></tr>
+        <tr><td>Hopper <code>wgmma.mma_async</code></td><td><code>warpgroup_mma</code>, <code>warpgroup_mma_wait</code></td></tr>
+        <tr><td>Hopper accumulator register layout</td><td><code>gl.NVMMADistributedLayout(version=[3, 0], ...)</code></td></tr>
+        <tr><td>Blackwell Tensor Memory (<code>tcgen05.alloc</code>, <code>.ld</code>, <code>.st</code>)</td><td><code>allocate_tensor_memory</code>, <code>TensorMemoryLayout</code>, <code>.load()</code>, <code>.store()</code></td></tr>
+        <tr><td>Blackwell <code>tcgen05.mma</code></td><td><code>tcgen05_mma</code></td></tr>
+        <tr><td>Blackwell <code>tcgen05.commit</code></td><td><code>tcgen05_commit</code></td></tr>
+        <tr><td>Warp specialization, register reallocation</td><td><code>gl.warp_specialize</code></td></tr>
+        <tr><td>CTA pair MMA (<code>cta_group::2</code>)</td><td><code>TensorMemoryLayout(..., two_ctas=True)</code></td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="path">The path of one output tile</h2>
+    <p>
+      A blocked GEMM computes one tile of the output D = A &times; B per program.
+      For each step along K, it loads a tile of A and a tile of B, multiplies them, and adds the result to the accumulator.
+      After the last step, it converts the accumulator to the output type and writes it back.
+      The question for the figure below: at each moment, which memory holds which data, and who moves it?
+      Step through it, and watch where the accumulator D (the warm box) lives in each column.
+    </p>
+
+    <figure class="figure stepfig" id="fig-path">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 684 446" role="img" aria-labelledby="fig-path-title">
+        <title id="fig-path-title">Data path of a GEMM tile on Hopper and on Blackwell. On Hopper the accumulator stays in registers. On Blackwell it stays in Tensor Memory and moves to registers only in the epilogue.</title>
+        <!-- Hopper column -->
+        <g transform="translate(6,0)">
+          <text class="th mid" x="150" y="22">Hopper (sm_90): wgmma</text>
+          <rect class="box" x="0" y="36" width="300" height="34" rx="6"/><text class="mid" x="150" y="58">global memory (HBM)</text>
+          <rect class="mem" x="0" y="104" width="300" height="70" rx="6"/><text class="tm mid" x="183" y="121">shared memory</text>
+          <g data-on="1"><rect class="tile" x="14" y="130" width="52" height="30" rx="3"/><text class="mid" x="40" y="150">A</text></g>
+          <g data-on="1"><rect class="tile" x="76" y="130" width="52" height="30" rx="3"/><text class="mid" x="102" y="150">B</text></g>
+          <g data-on="1"><rect class="tile" x="146" y="130" width="74" height="30" rx="3" data-hot="1"/><text class="mid tm" x="183" y="150">mbarrier</text></g>
+          <path class="arrow" d="M40 70V128" data-on="1" data-hot="1 5"/>
+          <path class="arrow" d="M102 70V128" data-on="1" data-hot="1 5"/>
+          <text class="code" x="110" y="86" data-on="1">tma.async_load</text>
+          <g data-on="2"><rect class="tc" x="14" y="220" width="150" height="40" rx="5"/><text class="mid" x="89" y="245">tensor core</text></g>
+          <g data-on="2"><rect class="box" x="196" y="220" width="96" height="40" rx="5"/><text class="mid" x="244" y="245">128 threads</text></g>
+          <path class="arrow" d="M196 240H166" data-on="2" data-hot="2 5"/>
+          <text class="code mid" x="244" y="278" data-on="2">warpgroup_mma</text>
+          <text class="code mid" x="244" y="294" data-on="4">warpgroup_mma_wait</text>
+          <path class="arrow" d="M40 160V218" data-on="3" data-hot="3 5"/>
+          <path class="arrow" d="M102 160V218" data-on="3" data-hot="3 5"/>
+          <g data-on="3"><rect class="acc" x="0" y="320" width="300" height="48" rx="6"/><text class="mid" x="150" y="340">registers of those 128 threads</text><text class="tm mid" x="150" y="358">accumulator D (fp32)</text></g>
+          <path class="arrow both" d="M89 262V318" data-on="3" data-hot="3 5"/>
+          <text class="tm mid" x="150" y="422" data-on="6">D is already in registers: no extra hop</text>
+          <g data-on="7"><rect class="tile" x="232" y="130" width="54" height="30" rx="3"/><text class="mid" x="259" y="150">C</text></g>
+          <path class="arrow" d="M300 344H316V145H288" data-on="7" data-hot="7"/>
+          <text class="code end" x="310" y="312" data-on="7">c_smem.store</text>
+          <path class="arrow" d="M259 130V72" data-on="7" data-hot="7"/>
+          <text class="code end" x="251" y="100" data-on="7">tma.async_store</text>
+        </g>
+        <!-- Blackwell column -->
+        <g transform="translate(362,0)">
+          <text class="th mid" x="150" y="22">Blackwell (sm_100): tcgen05</text>
+          <rect class="box" x="0" y="36" width="300" height="34" rx="6"/><text class="mid" x="150" y="58">global memory (HBM)</text>
+          <rect class="mem" x="0" y="104" width="300" height="70" rx="6"/><text class="tm mid" x="183" y="121">shared memory</text>
+          <g data-on="1"><rect class="tile" x="14" y="130" width="52" height="30" rx="3"/><text class="mid" x="40" y="150">A</text></g>
+          <g data-on="1"><rect class="tile" x="76" y="130" width="52" height="30" rx="3"/><text class="mid" x="102" y="150">B</text></g>
+          <g data-on="1"><rect class="tile" x="146" y="130" width="74" height="30" rx="3" data-hot="1 4"/><text class="mid tm" x="183" y="150">mbarrier</text></g>
+          <path class="arrow" d="M40 70V128" data-on="1" data-hot="1 5"/>
+          <path class="arrow" d="M102 70V128" data-on="1" data-hot="1 5"/>
+          <text class="code" x="110" y="86" data-on="1">tma.async_load</text>
+          <g data-on="2"><rect class="tc" x="14" y="220" width="150" height="40" rx="5"/><text class="mid" x="89" y="245">tensor core</text></g>
+          <g data-on="2"><rect class="box" x="196" y="220" width="96" height="40" rx="5"/><text class="mid" x="244" y="245">1 thread</text></g>
+          <path class="arrow" d="M196 240H166" data-on="2" data-hot="2 5"/>
+          <text class="code mid" x="244" y="278" data-on="2">tcgen05_mma</text>
+          <path class="arrow" d="M150 220V196H183V162" data-on="4" data-hot="4 5"/>
+          <text class="code" x="190" y="200" data-on="4">tcgen05_commit</text>
+          <path class="arrow" d="M40 160V218" data-on="3" data-hot="3 5"/>
+          <path class="arrow" d="M102 160V218" data-on="3" data-hot="3 5"/>
+          <g data-on="3"><rect class="acc" x="0" y="320" width="300" height="48" rx="6"/><text class="mid" x="150" y="340">Tensor Memory (TMEM)</text><text class="tm mid" x="150" y="358">accumulator D (fp32)</text></g>
+          <path class="arrow both" d="M89 262V318" data-on="3" data-hot="3 5"/>
+          <g data-on="6"><rect class="box" x="0" y="398" width="300" height="38" rx="6"/><text class="mid" x="150" y="422">registers (epilogue warps)</text></g>
+          <path class="arrow" d="M40 368V396" data-on="6" data-hot="6"/>
+          <text class="code" x="48" y="388" data-on="6">acc_tmem.load()</text>
+          <g data-on="7"><rect class="tile" x="232" y="130" width="54" height="30" rx="3"/><text class="mid" x="259" y="150">C</text></g>
+          <path class="arrow" d="M300 417H316V145H288" data-on="7" data-hot="7"/>
+          <text class="code end" x="310" y="312" data-on="7">c_smem.store</text>
+          <path class="arrow" d="M259 130V72" data-on="7" data-hot="7"/>
+          <text class="code end" x="251" y="100" data-on="7">tma.async_store</text>
+        </g>
+      </svg>
+      </div>
+      <ol class="steps" aria-live="polite">
+        <li><strong>Load.</strong> TMA copies a tile of A and a tile of B from global memory to shared memory. The TMA unit counts the bytes that arrive and completes a transaction on an mbarrier. The kernel calls <code>mbarrier.wait</code> before it uses the tiles. This step is the same on both GPUs.</li>
+        <li><strong>Issue.</strong> On Hopper, all 128 threads of a warpgroup issue <code>wgmma</code> together. On Blackwell, one thread issues <code>tcgen05.mma</code>, and the tensor core runs it asynchronously.</li>
+        <li><strong>Multiply.</strong> The tensor core reads A and B from shared memory and adds A &times; B into D. Hopper keeps D in the registers of the issuing threads. Blackwell keeps D in Tensor Memory.</li>
+        <li><strong>Complete.</strong> Hopper: <code>warpgroup_mma_wait</code> blocks the issuing warps until the MMA group is done. Blackwell: <code>tcgen05_commit</code> makes the tensor core arrive on an mbarrier when all earlier MMAs finish. Any warp can wait on that barrier.</li>
+        <li><strong>Repeat along K.</strong> Load, issue, multiply, complete, for each K block. The tiles of A and B move every step. D does not move.</li>
+        <li><strong>Epilogue, part 1.</strong> On Hopper, D is already in registers. On Blackwell, a warpgroup copies D from Tensor Memory to registers (<code>tcgen05.ld</code>, which Gluon calls <code>acc_tmem.load()</code>).</li>
+        <li><strong>Epilogue, part 2.</strong> Both GPUs convert D to the output type, store it to shared memory, and use a TMA store to write it to global memory.</li>
+      </ol>
+      <figcaption class="caption">Figure 1. The same blocked GEMM on Hopper and on Blackwell. The only structural difference is the warm box: where D lives during the K loop, and who must hold it.</figcaption>
+    </figure>
+
+    <h2 id="hopper">Hopper: wgmma, accumulator in registers</h2>
+    <p>
+      Here is the K loop of the blocked matmul in the Gluon <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/05-wgmma.py#L326-L380">wgmma tutorial</a>.
+      I kept every call that moves data.
+    </p>
+<pre><code class="language-python"># python/tutorials/gluon/05-wgmma.py, blocked_matmul_kernel (trimmed)
+a_smem = gl.allocate_shared_memory(dtype, a_desc.block_type.shape, a_desc.layout)
+b_smem = gl.allocate_shared_memory(dtype, b_desc.block_type.shape, b_desc.layout)
+...
+mma_layout: gl.constexpr = pick_wgmma_layout(dtype, BLOCK_M, BLOCK_N, num_warps)
+acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=mma_layout)
+
+bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
+mbarrier.init(bar, count=1)
+phase = 0
+
+for k in range(0, K, BLOCK_K):
+    mbarrier.expect(bar, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+    tma.async_load(a_desc, [off_m, k], bar, a_smem)
+    ...
+        tma.async_load(b_desc, [k, off_n], bar, b_smem)
+    mbarrier.wait(bar, phase=phase)
+    phase ^= 1
+    ...
+    acc = warpgroup_mma(a_smem, b, acc, is_async=True)
+    acc = warpgroup_mma_wait(num_outstanding=0, deps=(acc, ))
+...
+c_smem = gl.allocate_shared_memory(dtype, c_desc.block_type.shape, c_desc.layout)
+c_smem.store(acc.to(dtype))
+fence_async_shared()
+tma.async_store(c_desc, [off_m, off_n], c_smem)</code></pre>
+    <p>Three things in this code tell you where the data lives.</p>
+    <ul>
+      <li>
+        <code>acc</code> is a value, not a buffer.
+        It is a distributed tensor with the layout <code>NVMMADistributedLayout(version=[3, 0], ...)</code>, which is the wgmma register fragment layout.
+        Each thread of the warpgroup holds a fixed slice of D in its registers.
+      </li>
+      <li>
+        <code>warpgroup_mma</code> returns a new <code>acc</code>, and you must thread it through <code>warpgroup_mma_wait(..., deps=(acc, ))</code>.
+        The tutorial explains why: until the MMA completes, "we cannot access the result even though it is in registers."
+        The dependency in the code is a dependency on registers the hardware is still writing.
+      </li>
+      <li>
+        The operand rules match the <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#asynchronous-warpgroup-level-matrix-instructions">PTX <code>wgmma</code> spec</a>: A can come from registers or shared memory, B must be in shared memory, and the accumulator is in registers.
+        The PTX ISA defines <code>wgmma</code> as an instruction that all threads of a warpgroup (four contiguous warps) perform together.
+      </li>
+    </ul>
+    <p>
+      The TMA side is the same on both GPUs.
+      <code>mbarrier.expect</code> tells the barrier how many bytes to wait for, each <code>tma.async_load</code> names that barrier, and <code>mbarrier.wait</code> blocks until the bytes land.
+      The <code>phase</code> bit flips each time the barrier completes, so one barrier can serve the whole loop.
+    </p>
+
+    <h2 id="blackwell">Blackwell: tcgen05, accumulator in Tensor Memory</h2>
+    <p>
+      Now the same kernel from the <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/06-tcgen05.py#L295-L357">tcgen05 tutorial</a>.
+      Put it next to the Hopper version and look at the lines that changed.
+    </p>
+<pre><code class="language-python"># python/tutorials/gluon/06-tcgen05.py, blocked_matmul_kernel (trimmed)
+a_smem = gl.allocate_shared_memory(dtype, a_desc.block_type.shape, a_desc.layout)
+b_smem = gl.allocate_shared_memory(dtype, b_desc.block_type.shape, b_desc.layout)
+
+tma_bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
+mbarrier.init(tma_bar, count=1)
+mma_bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
+mbarrier.init(mma_bar, count=1)
+phase = 0
+
+tmem_layout: gl.constexpr = TensorMemoryLayout([BLOCK_M, BLOCK_N], col_stride=1)
+acc_tmem = allocate_tensor_memory(gl.float32, [BLOCK_M, BLOCK_N], tmem_layout)
+
+use_acc = False
+for k in range(0, K, BLOCK_K):
+    mbarrier.expect(tma_bar, a_desc.block_type.nbytes + b_desc.block_type.nbytes)
+    tma.async_load(a_desc, [off_m, k], tma_bar, a_smem)
+    tma.async_load(b_desc, [off_n, k] if TRANSPOSE_B else [k, off_n], tma_bar, b_smem)
+    mbarrier.wait(tma_bar, phase=phase)
+    ...
+    tcgen05_mma(a_smem, b, acc_tmem, use_acc=use_acc)
+    tcgen05_commit(mma_bar)
+    mbarrier.wait(mma_bar, phase=phase)
+    use_acc = True
+    phase ^= 1
+...
+acc = acc_tmem.load()
+
+c_smem = gl.allocate_shared_memory(dtype, c_desc.block_type.shape, c_desc.layout)
+c_smem.store(acc.to(dtype))
+fence_async_shared()
+tma.async_store(c_desc, [off_m, off_n], c_smem)</code></pre>
+    <p>Each change is one hardware feature.</p>
+    <ul>
+      <li>
+        <strong><code>allocate_tensor_memory</code></strong> is <code>tcgen05.alloc</code>.
+        The <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensor-memory">PTX ISA</a> describes Tensor Memory on sm_100 as 128 rows (lanes) by 512 columns of 32-bit cells per CTA, allocated in units of columns.
+        The tutorial points out that 128 &times; 512 = 64K cells, the same count as the SM register file.
+      </li>
+      <li>
+        <strong><code>acc_tmem</code> is a descriptor, not a value.</strong>
+        <code>tcgen05_mma</code> returns nothing; it mutates the memory that <code>acc_tmem</code> points to.
+        There is no <code>deps=</code> threading, because no register holds a result that is not ready yet.
+      </li>
+      <li>
+        <strong><code>use_acc=False</code></strong> on the first step zeroes the accumulator inside the MMA.
+        On Hopper the kernel creates the zeros in registers with <code>gl.zeros</code>; on Blackwell nothing has to write zeros into TMEM.
+      </li>
+      <li>
+        <strong><code>tcgen05_commit(mma_bar)</code></strong> is <code>tcgen05.commit</code>.
+        It makes the mbarrier arrive when all earlier <code>tcgen05</code> operations finish.
+        Completion is now the same mechanism as TMA completion: a barrier in shared memory, which any warp can wait on.
+        (The tutorial warns that you must not reuse one mbarrier for both TMA and <code>tcgen05_mma</code>, so this kernel has two.)
+      </li>
+      <li>
+        <strong>One thread issues the MMA.</strong>
+        The PTX <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-issue-granularity">issue granularity table</a> says that for <code>.mma</code>, <code>.cp</code>, <code>.shift</code>, and <code>.commit</code>, "an issue from a single thread in the current CTA would initiate the base operation."
+        The <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/10-tcgen05-copy.py">tcgen05 copy tutorial</a> gives a good mental model: the tensor core pipe is like "a single thread running tensor core specific instructions on the SM," and it runs <code>tcgen05</code> operations in order.
+      </li>
+      <li>
+        <strong><code>acc_tmem.load()</code></strong> is <code>tcgen05.ld</code>, and it has a rule.
+        Each warp of a warpgroup can access only its own quarter of the 128 lanes (<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-tensor-memory-ld-st-access-restrictions">PTX access restrictions</a>).
+        So a full warpgroup, 4 warps, must read the accumulator out.
+        Gluon encodes this in the layout: <code>acc_tmem.get_reg_layout()</code> gives the only register layouts that match the TMEM layout.
+      </li>
+    </ul>
+    <p>
+      The operand rules also change.
+      The <code>tcgen05_mma</code> docstring says A can be in shared memory or tensor memory, B must be in shared memory, and the accumulator must be in tensor memory.
+      For fp16 inputs and one CTA, the PTX ISA lists M = 64 or 128 and N from 8 to 256 in steps of 8.
+    </p>
+
+    <h2 id="registers">Why it matters: the register budget</h2>
+    <p>
+      So the accumulator moved.
+      Why should a kernel writer care?
+      Because the accumulator is the largest thing a GEMM kernel holds, and on Hopper it competes with everything else for registers.
+      Here is the napkin math for the tile shape the tutorials use, 128 &times; 256 with an fp32 accumulator.
+    </p>
+    <ul>
+      <li>D has 128 &times; 256 = 32,768 fp32 values, which is 128 KB.</li>
+      <li>The register file on Hopper and Blackwell has 64K 32-bit registers per SM, which is 256 KB, and one thread can use at most 255 of them (<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html">CUDA compute capability table</a>). D alone takes half of the SM's register file.</li>
+      <li>With 4 warps (128 threads), each thread must hold 32,768 / 128 = 256 accumulator registers. That is more than the limit before you count one address or loop counter.</li>
+      <li>With 8 warps, each thread holds 128. That fits, with room for the rest of the kernel.</li>
+    </ul>
+    <p>
+      The <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/07-persistence.py#L279-L281">persistence tutorial</a> states the same result: "BLOCK_M=128 and BLOCK_N=256 ... gives the maximum instruction shape on both Blackwell and Hopper. However, on Hopper we need 8 warps to fit the accumulator in registers."
+      On Blackwell, the same D takes 256 of the 512 TMEM columns, and the registers are free.
+    </p>
+
+    <figure class="figure">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 680 214" role="img" aria-labelledby="fig-regs-title">
+        <title id="fig-regs-title">Hopper needs 256 registers per thread for a 128 by 256 fp32 accumulator with 4 warps, which is over the 255 limit, or 128 with 8 warps. Blackwell puts two such accumulators in Tensor Memory, 256 columns each.</title>
+        <text class="th" x="0" y="18">Hopper: D in registers</text>
+        <text class="tm" x="0" y="38">registers per thread for D (128 x 256, fp32)</text>
+        <text x="0" y="71">4 warps</text>
+        <rect class="danger" x="80" y="54" width="280" height="24" rx="3"/><text class="tin" x="220" y="70">256</text>
+        <text x="0" y="119">8 warps</text>
+        <rect class="accent" x="80" y="102" width="140" height="24" rx="3"/><text class="tin" x="150" y="118">128</text>
+        <line class="limit" x1="359" y1="46" x2="359" y2="136"/>
+        <text class="tm end" x="372" y="152">limit: 255 per thread</text>
+        <text class="tm" x="0" y="184">Register file: 64K x 32 bit per SM.</text>
+        <text class="tm" x="0" y="202">D alone fills half of it.</text>
+
+        <text class="th" x="400" y="18">Blackwell: D in Tensor Memory</text>
+        <text class="tm" x="400" y="38">128 lanes x 512 columns x 32 bit</text>
+        <rect class="acc0" x="400" y="50" width="135" height="90"/>
+        <text class="mid" x="467" y="92">acc[0]</text><text class="tm mid" x="467" y="110">128 x 256 fp32</text>
+        <rect class="acc" x="535" y="50" width="135" height="90"/>
+        <text class="mid" x="602" y="92">acc[1]</text><text class="tm mid" x="602" y="110">128 x 256 fp32</text>
+        <text class="tm mid" x="467" y="156">columns 0-255</text><text class="tm mid" x="602" y="156">columns 256-511</text>
+        <text class="tm" x="400" y="184">MMA warp: 1 warp, 24 registers.</text>
+        <text class="tm" x="400" y="202">Two full accumulators fit at once.</text>
+      </svg>
+      </div>
+      <figcaption class="caption">Figure 2. Where a 128 &times; 256 fp32 accumulator fits. On Hopper it must be split across the registers of the MMA warps. On Blackwell, Tensor Memory holds two of them, and the warp that issues the MMA needs almost no registers.</figcaption>
+    </figure>
+    <p>
+      The right side of Figure 2 is not a made-up configuration.
+      The warp-specialized kernel in the next section allocates exactly that: <code>allocate_tensor_memory(gl.float32, [2, BLOCK_M, BLOCK_N], tmem_layout)</code> with BLOCK_M = 128 and BLOCK_N = 256.
+      Two buffers fill all 512 columns.
+      Tensor memory is a budget too, just a separate one.
+      The tcgen05 tutorial notes that an allocation blocks if there is not enough tensor memory free on the SM.
+    </p>
+
+    <h2 id="ws">Warp specialization gets cheap</h2>
+    <p>
+      Warp specialization means different warps do different jobs: one warp issues loads, one issues MMAs, and others run the epilogue.
+      The warps talk through mbarriers in shared memory, and the warp scheduler overlaps them.
+      The question for this section: how does the epilogue of one tile overlap the MMAs of the next tile, if both need the accumulator?
+    </p>
+    <p>
+      The answer is two accumulator buffers in TMEM, and a pair of barriers per buffer.
+      Here is the MMA partition of the <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/08-warp-specialization.py#L451-L481">warp specialization tutorial</a>.
+    </p>
+<pre><code class="language-python"># python/tutorials/gluon/08-warp-specialization.py, matmul_mma_partition (trimmed)
+for _ in range(scheduler.get_num_tiles()):
+    # Acquire the accumulator for the entire inner loop.
+    mbarrier.wait(acc_empty_bars.index(acc_state.index), acc_state.phase)
+    acc_buf = p.acc_bufs.index(acc_state.index)
+    use_acc = False
+    for k in range(0, K, BLOCK_K):
+        # Acquire operands, issue MMA, and complete asynchronously.
+        mbarrier.wait(load_ready_bars.index(load_state.index), load_state.phase)
+        tcgen05_mma(p.a_bufs.index(load_state.index), p.b_bufs.index(load_state.index), acc_buf, use_acc=use_acc)
+        tcgen05_commit(load_empty_bars.index(load_state.index))
+        load_state = load_state.next()
+        use_acc = True
+    # Complete the accumulator asynchronously.
+    tcgen05_commit(acc_ready_bars.index(acc_state.index))
+    acc_state = acc_state.next()</code></pre>
+    <p>
+      Notice what this warp never does: it never waits for an MMA to finish.
+      <code>tcgen05_commit(load_empty_bars...)</code> tells the load warp "this shared memory slot is free" when the MMA that reads it is done.
+      <code>tcgen05_commit(acc_ready_bars...)</code> tells the epilogue "this accumulator is complete."
+      The tensor core signals both, so the MMA warp only waits for inputs.
+      And the kernel launch line shows how little this warp needs:
+    </p>
+<pre><code class="language-python"># python/tutorials/gluon/08-warp-specialization.py, matmul_warp_specialized_kernel
+gl.warp_specialize([
+    (matmul_epilogue_partition, (p, SchedulerImpl)),
+    (matmul_load_partition, (p, SchedulerImpl)),
+    (matmul_mma_partition, (p, SchedulerImpl)),
+], [1, 1], [24, 24])</code></pre>
+    <p>
+      The first function is the default partition, and it runs on the kernel's <code>num_warps</code> warps (4 here, one warpgroup, which is what <code>tcgen05.ld</code> needs).
+      The two lists give the worker partitions 1 warp each and 24 registers each.
+      An MMA warp with 24 registers is only possible because it does not hold the accumulator.
+      On Hopper, the warps that issue <code>wgmma</code> are the warps that hold D, so the math warps must be a full warpgroup with a large register budget.
+    </p>
+
+    <figure class="figure stepfig" id="fig-ws">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 680 246" role="img" aria-labelledby="fig-ws-title">
+        <title id="fig-ws-title">Schedule of a warp-specialized Blackwell matmul. The load warp and MMA warp work on the next tile while the epilogue warps store the previous tile. Two accumulator buffers in Tensor Memory alternate between tiles.</title>
+        <text x="8" y="47">load (1 warp)</text>
+        <text x="8" y="83">MMA (1 warp)</text>
+        <text x="8" y="119">epilogue (4 warps)</text>
+        <line class="sep" x1="0" y1="140" x2="670" y2="140"/>
+        <text x="8" y="167">TMEM acc[0]</text>
+        <text x="8" y="203">TMEM acc[1]</text>
+        <g data-on="1" class="bar"><rect class="f0" x="151" y="30" width="28" height="26" rx="3"/><text class="tin" x="165" y="47">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="181" y="30" width="28" height="26" rx="3"/><text class="tin" x="195" y="47">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="211" y="30" width="28" height="26" rx="3"/><text class="tin" x="225" y="47">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="241" y="30" width="28" height="26" rx="3"/><text class="tin" x="255" y="47">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="181" y="66" width="28" height="26" rx="3"/><text class="tin" x="195" y="83">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="211" y="66" width="28" height="26" rx="3"/><text class="tin" x="225" y="83">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="241" y="66" width="28" height="26" rx="3"/><text class="tin" x="255" y="83">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="271" y="66" width="28" height="26" rx="3"/><text class="tin" x="285" y="83">t0</text></g>
+        <g data-on="1" class="bar"><rect class="f0" x="181" y="150" width="148" height="26" rx="3"/><text class="tin" x="255" y="167">D of t0</text></g>
+        <g data-on="2" data-hot="2" class="bar"><rect class="f0" x="301" y="102" width="88" height="26" rx="3"/><text class="tin" x="345" y="119">store t0</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="271" y="30" width="28" height="26" rx="3"/><text class="tin" x="285" y="47">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="301" y="30" width="28" height="26" rx="3"/><text class="tin" x="315" y="47">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="331" y="30" width="28" height="26" rx="3"/><text class="tin" x="345" y="47">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="361" y="30" width="28" height="26" rx="3"/><text class="tin" x="375" y="47">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="301" y="66" width="28" height="26" rx="3"/><text class="tin" x="315" y="83">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="331" y="66" width="28" height="26" rx="3"/><text class="tin" x="345" y="83">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="361" y="66" width="28" height="26" rx="3"/><text class="tin" x="375" y="83">t1</text></g>
+        <g data-on="2" class="bar"><rect class="f1" x="391" y="66" width="28" height="26" rx="3"/><text class="tin" x="405" y="83">t1</text></g>
+        <g data-on="2" data-hot="2" class="bar"><rect class="f1" x="301" y="186" width="148" height="26" rx="3"/><text class="tin" x="375" y="203">D of t1</text></g>
+        <g data-on="2"><line class="limit" x1="330" y1="146" x2="330" y2="180"/><text class="tm" x="336" y="172">free</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="391" y="30" width="28" height="26" rx="3"/><text class="tin" x="405" y="47">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="421" y="30" width="28" height="26" rx="3"/><text class="tin" x="435" y="47">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="451" y="30" width="28" height="26" rx="3"/><text class="tin" x="465" y="47">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="481" y="30" width="28" height="26" rx="3"/><text class="tin" x="495" y="47">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="421" y="66" width="28" height="26" rx="3"/><text class="tin" x="435" y="83">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="451" y="66" width="28" height="26" rx="3"/><text class="tin" x="465" y="83">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="481" y="66" width="28" height="26" rx="3"/><text class="tin" x="495" y="83">t2</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="511" y="66" width="28" height="26" rx="3"/><text class="tin" x="525" y="83">t2</text></g>
+        <g data-on="3" data-hot="3" class="bar"><rect class="f2" x="421" y="150" width="148" height="26" rx="3"/><text class="tin" x="495" y="167">D of t2</text></g>
+        <g data-on="3" data-hot="3" class="bar"><rect class="f1" x="421" y="102" width="88" height="26" rx="3"/><text class="tin" x="465" y="119">store t1</text></g>
+        <g data-on="3" class="bar"><rect class="f2" x="541" y="102" width="88" height="26" rx="3"/><text class="tin" x="585" y="119">store t2</text></g>
+        <line class="sep" x1="150" y1="228" x2="660" y2="228"/>
+        <text class="tm end" x="660" y="242">time (schematic) &rarr;</text>
+      </svg>
+      </div>
+      <ol class="steps" aria-live="polite">
+        <li><strong>Tile t0.</strong> The load warp fills a ring of shared memory slots. The MMA warp issues <code>tcgen05_mma</code> into <code>acc[0]</code>, one K block at a time. Each <code>tcgen05_commit(load_empty_bars...)</code> gives a slot back to the load warp.</li>
+        <li><strong>Tile t1 overlaps the epilogue of t0.</strong> After the last K block, <code>tcgen05_commit(acc_ready_bars...)</code> wakes the epilogue warps. They read t0 from <code>acc[0]</code> into registers and arrive on <code>acc_empty</code> ("free"). They then store from registers. Meanwhile the MMA warp is already writing t1 into <code>acc[1]</code>.</li>
+        <li><strong>Tile t2 reuses acc[0].</strong> The MMA warp waits on <code>acc_empty_bars</code> for <code>acc[0]</code>, then starts t2. The tensor core never waits for a store to global memory.</li>
+      </ol>
+      <figcaption class="caption">Figure 3. The warp-specialized, persistent schedule from tutorial 08, with 4 K blocks per tile. Widths are schematic, not measured. The two TMEM rows are what make the overlap possible.</figcaption>
+    </figure>
+    <p>
+      One detail in the epilogue partition is worth a look.
+      It arrives on <code>acc_empty</code> right after the first shared memory store, not after the last TMA store.
+      The full accumulator has already been copied to registers by then, so TMEM is free for the next tile while the epilogue keeps storing.
+    </p>
+
+    <h2 id="twocta">Two CTAs, one MMA</h2>
+    <p>
+      The last feature I want to show follows from the same idea.
+      If the MMA is issued by one thread and writes to TMEM, it does not need to be tied to one CTA's warps at all.
+      With <code>cta_group::2</code>, the PTX ISA lets one thread in a CTA pair issue an MMA that uses the shared memory and tensor memory of both CTAs.
+      For fp16 the M dimension of one instruction goes up to 256.
+    </p>
+    <p>
+      The <a href="https://github.com/triton-lang/triton/blob/24667335dc5a6e0a0f94c68834d8e6cf5b0455dd/python/tutorials/gluon/14-multicta.py#L314-L420">multi-CTA tutorial</a> describes the data placement: A is split along M between the two CTAs, B is split along N, and the accumulator is split along M.
+      In Gluon, the switch is one flag on the TMEM layout:
+    </p>
+<pre><code class="language-python"># python/tutorials/gluon/14-multicta.py, two_cta_tcgen05_kernel (trimmed)
+tma_bar = mbarrier.allocate_mbarrier(two_ctas=True)
+mma_bar = mbarrier.allocate_mbarrier()
+...
+acc_layout: gl.constexpr = TensorMemoryLayout(
+    block=(cta_m, tile_n),
+    col_stride=1,
+    cga_layout=cga_layout,
+    two_ctas=True,
+)
+acc = allocate_tensor_memory(gl.float32, [cluster_m, tile_n], acc_layout)
+
+tcgen05_mma(smem_a, smem_b, acc, use_acc=False, mbarriers=[mma_bar])
+mbarrier.wait(mma_bar, phase=0, deps=[smem_a, smem_b])</code></pre>
+
+    <figure class="figure">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 680 240" role="img" aria-labelledby="fig-2cta-title">
+        <title id="fig-2cta-title">Two-CTA MMA. Each CTA holds half of A by rows and half of B by columns in shared memory. One MMA of 256 by N reads all four pieces and writes 128 rows of D into each CTA's Tensor Memory.</title>
+        <rect class="box" x="4" y="4" width="320" height="232" rx="8" style="fill:none"/>
+        <rect class="box" x="356" y="4" width="320" height="232" rx="8" style="fill:none"/>
+        <text class="th" x="16" y="26">CTA 0 (lead)</text>
+        <text class="th" x="368" y="26">CTA 1 (peer)</text>
+        <rect class="tile" x="20" y="40" width="130" height="40" rx="3"/><text class="mid" x="85" y="65">A rows 0-127</text>
+        <rect class="tile" x="170" y="40" width="136" height="40" rx="3"/><text class="mid" x="238" y="65">B cols 0 to N/2</text>
+        <rect class="tile" x="372" y="40" width="130" height="40" rx="3"/><text class="mid" x="437" y="65">A rows 128-255</text>
+        <rect class="tile" x="522" y="40" width="136" height="40" rx="3"/><text class="mid" x="590" y="65">B cols N/2 to N</text>
+        <path class="arrow" d="M85 80V116"/><path class="arrow" d="M238 80V116"/>
+        <path class="arrow" d="M437 80V116"/><path class="arrow" d="M590 80V116"/>
+        <rect class="tc" x="40" y="118" width="600" height="44" rx="5"/>
+        <text class="mid" x="340" y="137">one tcgen05.mma, 256 x N x K</text>
+        <text class="tm mid" x="340" y="154">issued by one thread in CTA 0</text>
+        <path class="arrow" d="M163 162V188"/><path class="arrow" d="M515 162V188"/>
+        <rect class="acc" x="20" y="190" width="286" height="36" rx="3"/><text class="mid" x="163" y="213">TMEM: D rows 0-127</text>
+        <rect class="acc" x="372" y="190" width="286" height="36" rx="3"/><text class="mid" x="515" y="213">TMEM: D rows 128-255</text>
+      </svg>
+      </div>
+      <figcaption class="caption">Figure 4. A CTA pair runs one MMA. Each CTA keeps only half of the B tile in shared memory, but every column of B serves all 256 rows of the pair.</figcaption>
+    </figure>
+    <p>
+      Why is this useful?
+      Look at B in Figure 4.
+      Each CTA loads and stores only half of the B tile, yet the MMA uses every B column against 256 rows of A.
+      For the same output tile per CTA, that halves the shared memory each CTA spends on B, and the space can go to deeper pipelines.
+      The barrier changes follow the hardware too: the barrier that the lead CTA waits on before it issues the MMA is created with <code>two_ctas=True</code>, so it waits for the loads of both CTAs.
+      The tutorial also notes that the MMA completion signal is multicast to both CTAs of the pair, so <code>mma_bar</code> does not need the flag.
+    </p>
+
+    <h2 id="numbers">What the tutorials measured</h2>
+    <p>
+      I did not run these kernels for this post.
+      The tutorials print their own benchmark results in comments, and I copy a few of them here to show the direction of each step.
+      The tutorials do not say which Blackwell part they ran on, so read these as relative, not as a spec.
+      All rows use fp16 inputs and M = N = 8192.
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Kernel (tutorial)</th><th>BLOCK M, N, K</th><th class="num">K</th><th class="num">TFLOPS</th></tr></thead>
+      <tbody>
+        <tr><td>blocked, no pipelining (06)</td><td>128, 128, 128</td><td class="num">16384</td><td class="num">1019.46</td></tr>
+        <tr><td>software pipelined, 8 warps (06)</td><td>128, 128, 64</td><td class="num">16384</td><td class="num">1113.49</td></tr>
+        <tr><td>warp-specialized, persistent (08)</td><td>128, 256, 64</td><td class="num">4096</td><td class="num">1317.58</td></tr>
+        <tr><td>cuBLAS, same run (08)</td><td>-</td><td class="num">4096</td><td class="num">1432.32</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      The warp-specialized kernel is the first one that uses the 128 &times; 256 tile with double-buffered TMEM accumulators, and it is the first one that gets close to cuBLAS.
+      Tutorial 08 ends with a note that tutorial 14 adds multi-CTA techniques to go further.
+    </p>
+
+    <h2 id="limits">What I did not cover</h2>
+    <p>
+      I kept this post to the data path of a dense fp16 GEMM.
+      I left out block-scaled MMA (<code>tcgen05_mma_scaled</code>, for FP8 and FP4 with scale factors in TMEM), <code>tcgen05_copy</code> from shared memory to TMEM, TMA multicast, and cluster launch control.
+      Each has its own Gluon tutorial in the same folder.
+      I also did not go into how Gluon layouts are represented as linear layouts, which is the topic of <code>02-layouts.py</code>.
+    </p>
+    <p>
+      For the same story told in CUTLASS terms, I recommend the Colfax tutorials on <a href="https://research.colfax-intl.com/cutlass-tutorial-wgmma-hopper/">wgmma on Hopper</a> and on <a href="https://research.colfax-intl.com/cutlass-tutorial-writing-gemm-kernels-using-tensor-memory-for-nvidia-blackwell-gpus/">Tensor Memory on Blackwell</a>, and NVIDIA's <a href="https://docs.nvidia.com/cutlass/latest/media/docs/cpp/blackwell_functionality.html">CUTLASS Blackwell functionality</a> page.
+    </p>
+    <p>
+      What I take from reading this code: Blackwell did not just make the tensor core faster.
+      It moved the accumulator out of the threads.
+      Once the threads no longer own the result, the MMA becomes a job you submit and wait on with a barrier, like a TMA copy.
+      Gluon shows that directly: the Blackwell kernel reads as a list of async jobs and the barriers between them.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="steps.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

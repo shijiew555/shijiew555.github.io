@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coarse TPU or fine GPU: which one can an agent harness? - Shijie (Jacob) Wang</title>
+<meta name="description" content="What KernelBench, MultiKernelBench, JAXBench, and ParallelKernelBench say about whether AI agents write better kernels for TPUs (XLA, Pallas) or GPUs (CUDA), and why verification decides the answer.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post .ladder { list-style: none; margin: 0; padding: 0; border-left: 4px solid var(--line); }
+.post .ladder li { position: relative; margin: 0 0 10px 0; padding: 10px 14px 10px 18px; background: var(--panel); border: 1px solid var(--line); border-left: none; border-radius: 0 8px 8px 0; }
+.post .ladder li::before { content: ""; position: absolute; left: -4px; top: 0; bottom: 0; width: 4px; background: var(--accent); opacity: var(--o, 0.2); }
+.post .ladder .lvl { font-weight: 600; }
+.post .ladder .tag { font: 500 12.5px var(--f-mono); color: var(--muted); margin-left: 6px; }
+.post .ladder dl { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); gap: 2px 12px; margin: 6px 0 0; font-size: 14.5px; }
+.post .ladder dt { color: var(--muted); }
+.post .ladder dd { margin: 0; }
+.post .ladder-ends { display: flex; justify-content: space-between; font: 500 12.5px var(--f-mono); color: var(--muted); margin: 0 0 6px; }
+.post .bars { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); gap: 6px 12px; align-items: center; font-size: 14px; }
+.post .bars .model { font-weight: 600; grid-column: 1 / -1; margin-top: 8px; }
+.post .bars .plat { color: var(--muted); font-family: var(--f-mono); font-size: 13px; }
+.post .bar { position: relative; height: 18px; background: var(--grid, var(--line)); border-radius: 3px; }
+.post .bar .pass { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; opacity: 0.35; }
+.post .bar .fast { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; }
+.post .bar.cuda .pass, .post .bar.cuda .fast { background: var(--accent); }
+.post .bar.pallas .pass, .post .bar.pallas .fast { background: var(--warm); }
+.post .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13.5px; color: var(--muted); margin: 0 0 8px; }
+.post .legend i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; background: var(--muted); }
+.post .legend i.p { opacity: 0.35; }
+.post .wrap-cells th, .post .wrap-cells td { white-space: normal; vertical-align: top; min-width: 7em; }
+@media (max-width: 760px) {
+  .post .ladder dl { grid-template-columns: minmax(0, 1fr); }
+  .post .ladder dt { margin-top: 4px; }
+  .post .bars { grid-template-columns: 4.5em minmax(0, 1fr); }
+}
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Coarse TPU or fine GPU: which one can an agent harness?</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#ladder">The granularity ladder</a></li>
+        <li><a href="#measures">What each benchmark measures</a></li>
+        <li><a href="#like-for-like">The one like-for-like comparison</a></li>
+        <li><a href="#loud-quiet">Loud errors and quiet errors</a></li>
+        <li><a href="#room">Room to win depends on the baseline</a></li>
+        <li><a href="#hacking">The attack surface grows with granularity</a></li>
+        <li><a href="#verdict">My answer, and what would change it</a></li>
+      </ol>
+    </nav>
+
+    <p>
+      In this post I try to answer one question with the benchmark evidence that exists today.
+      When an AI agent writes and optimizes kernels, which target is easier for it to harness: a coarse-grained TPU, where the agent writes JAX or Pallas and a compiler owns most decisions, or a fine-grained NVIDIA or AMD GPU, where the agent controls threads, warps, and shared memory in CUDA, HIP, or Triton?
+    </p>
+    <p>
+      I started with a thesis to test, not to defend.
+      Coarser abstractions give an agent fewer ways to be wrong but less room to win.
+      Finer abstractions give more room but a larger, noisier search space, so verification matters more.
+    </p>
+    <p>
+      My short answer: the thesis is half right, and the half that is wrong is the interesting part.
+      On the evidence, the coarse stack does not make agents less wrong by default.
+      Today it makes them <em>more</em> wrong, because Pallas is rare in training data.
+      What the coarse stack does change is <em>how</em> the agent is wrong: its errors are loud (the compiler rejects the program), while GPU errors are quiet (the kernel runs and returns wrong numbers, or games the timer).
+      Loud errors are cheap to verify.
+      Quiet errors need a good harness.
+      That is why I think the right level of abstraction plus a strong verifier, not the hardware, decides whether automated kernel optimization can be trusted.
+    </p>
+    <p>
+      I have worked on both sides, on NVIDIA and AMD GPUs and on Google TPUs.
+      But every number below comes from someone else's paper or repo, with the version I read.
+      I did not rerun any of these benchmarks for this post.
+    </p>
+
+    <h2 id="ladder">The granularity ladder</h2>
+    <p>
+      "Coarse" and "fine" are not two points.
+      They are a ladder, and each rung moves some decisions from the compiler to the agent.
+      The figure below lists what the agent controls at each rung, what a typical mistake looks like there, and which benchmark lives there.
+    </p>
+
+    <figure class="figure">
+      <div>
+        <p class="ladder-ends" aria-hidden="true"><span>coarse: compiler decides</span><span>fine: agent decides</span></p>
+        <ol class="ladder">
+          <li style="--o: 0.15">
+            <span class="lvl">JAX + XLA (jax.jit)</span><span class="tag">TPU, GPU</span>
+            <dl>
+              <dt>Agent controls</dt><dd>The math, the shapes, the dtypes, sharding annotations.</dd>
+              <dt>Compiler controls</dt><dd>Fusion, layout, buffer assignment, tiling onto the MXU.</dd>
+              <dt>Typical mistake</dt><dd>A wrong formula. It fails a numeric test.</dd>
+              <dt>Benchmarks</dt><dd>The baseline in JAXBench.</dd>
+            </dl>
+          </li>
+          <li style="--o: 0.35">
+            <span class="lvl">Pallas on TPU (Mosaic)</span><span class="tag">TPU</span>
+            <dl>
+              <dt>Agent controls</dt><dd>Grid, BlockSpec tiles, VMEM/SMEM/HBM placement, prefetch and pipelining.</dd>
+              <dt>Compiler controls</dt><dd>Vector instructions on (8, 128) registers, MXU issue, the sequential core.</dd>
+              <dt>Typical mistake</dt><dd>A hallucinated API or an illegal block shape. It fails at lowering.</dd>
+              <dt>Benchmarks</dt><dd>JAXBench, MultiKernelBench (Pallas).</dd>
+            </dl>
+          </li>
+          <li style="--o: 0.55">
+            <span class="lvl">Triton</span><span class="tag">NVIDIA, AMD</span>
+            <dl>
+              <dt>Agent controls</dt><dd>Block tiles, the program grid, num_warps, masks.</dd>
+              <dt>Compiler controls</dt><dd>Threads, shared memory, tensor core instructions.</dd>
+              <dt>Typical mistake</dt><dd>A wrong mask or index. It runs and returns wrong values.</dd>
+              <dt>Benchmarks</dt><dd>KernelBench and PKB accept it as a backend.</dd>
+            </dl>
+          </li>
+          <li style="--o: 0.8">
+            <span class="lvl">CUDA / HIP</span><span class="tag">NVIDIA, AMD</span>
+            <dl>
+              <dt>Agent controls</dt><dd>Threads, warps, shared memory, synchronization, streams, launch setup.</dd>
+              <dt>Compiler controls</dt><dd>Register allocation and instruction scheduling.</dd>
+              <dt>Typical mistake</dt><dd>A race or a missing sync. It passes some inputs and fails others. Or a side stream that hides work from the timer.</dd>
+              <dt>Benchmarks</dt><dd>KernelBench, MultiKernelBench (CUDA).</dd>
+            </dl>
+          </li>
+          <li style="--o: 1">
+            <span class="lvl">Multi-GPU CUDA with symmetric memory</span><span class="tag">NVLink</span>
+            <dl>
+              <dt>Agent controls</dt><dd>All of the above, plus ranks, peer loads and stores, barriers, and collective order.</dd>
+              <dt>Compiler controls</dt><dd>Nothing across GPUs.</dd>
+              <dt>Typical mistake</dt><dd>A rank ordering bug. It deadlocks or returns a wrong shard.</dd>
+              <dt>Benchmarks</dt><dd>ParallelKernelBench.</dd>
+            </dl>
+          </li>
+        </ol>
+      </div>
+      <figcaption class="caption">
+        Each rung down hands the agent more decisions.
+        The "typical mistake" row is the point of this post: near the top, mistakes stop the program; near the bottom, mistakes let it run.
+        The Pallas row follows the <a href="https://docs.jax.dev/en/latest/pallas/tpu/details.html">Pallas TPU guide</a> and the <a href="https://arxiv.org/abs/2607.20466">JAXBench paper</a> (Section 1).
+      </figcaption>
+    </figure>
+
+    <p>
+      One detail about the TPU rung matters later.
+      A TPU core is a sequential machine with wide vector registers and a 256&times;256 systolic matrix unit on v6e, not thousands of SIMT threads (<a href="https://arxiv.org/abs/2607.20466">JAXBench, v1, May 2026</a>, Section 1).
+      So even at the "fine" end of the TPU stack, the agent never writes a thread index or a <code>__syncthreads()</code>.
+      There is no rung on the TPU side that matches the CUDA rung.
+    </p>
+
+    <h2 id="measures">What each benchmark measures</h2>
+    <p>
+      Before any number, the fine print.
+      These benchmarks differ in hardware, baseline, correctness test, models, and year.
+      Most of their headline numbers cannot be put side by side.
+    </p>
+
+    <div class="table-wrap"><table class="wrap-cells">
+      <thead><tr><th>Benchmark (version read)</th><th>Hardware</th><th>Agent writes</th><th>Speedup baseline</th><th>Correctness test</th><th>Models</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://arxiv.org/abs/2502.10517">KernelBench</a> (arXiv v1, Feb 2025)</td><td>NVIDIA L40S</td><td>CUDA (any)</td><td>PyTorch eager; also torch.compile</td><td>5 random inputs</td><td>o1, DeepSeek R1, Claude 3.5 Sonnet, others</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2507.17773">MultiKernelBench</a> (arXiv v2, Jul 2025)</td><td>NVIDIA L20; TPU v2-8</td><td>CUDA; Pallas</td><td>PyTorch eager</td><td>5 inputs, atol = rtol = 1e-2</td><td>Claude Sonnet 4, DeepSeek R1, GPT-4o, Qwen3, others</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2607.20466">JAXBench</a> (arXiv v1, May 2026)</td><td>TPU v6e, 1 chip</td><td>Pallas</td><td>XLA (jax.jit)</td><td>bf16 inputs, atol = rtol = 1e-2</td><td>Gemini 3 Flash; Gemini 3.1 Pro on 5 tasks</td></tr>
+        <tr><td><a href="https://arxiv.org/abs/2609.04523">MaxKernel</a> on JAXBench (arXiv v2, Nov 2026)</td><td>TPU v6e</td><td>Pallas</td><td>XLA</td><td>1e-2, relaxed to 1e-1 for some tasks</td><td>Gemini 3.1 Pro</td></tr>
+        <tr><td><a href="https://www.together.ai/blog/parallelkernelbench">ParallelKernelBench</a> (blog, Jun 2026)</td><td>NVLink node (showcase: 4&times;H100)</td><td>Multi-GPU CUDA</td><td>PyTorch + NCCL</td><td>Per-rank outputs, 5 RNG trials by default</td><td>GPT-5.5, Claude Opus 4.7, Gemini 3 Pro, others</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+      Three columns make most cross-benchmark comparisons invalid.
+    </p>
+    <ul>
+      <li>
+        <strong>The baseline.</strong>
+        PyTorch eager runs one kernel per op and does not fuse.
+        XLA fuses the whole program.
+        A 1.3&times; win over XLA and a 1.3&times; win over PyTorch eager are different claims.
+        KernelBench itself shows how much this matters: DeepSeek R1's one-shot fast<sub>1</sub> on Level 1 is 12% against eager and 38% against torch.compile, because torch.compile has runtime overhead on small Level 1 problems (<a href="https://arxiv.org/abs/2502.10517">KernelBench</a>, Table 1).
+      </li>
+      <li>
+        <strong>The models.</strong>
+        KernelBench and MultiKernelBench test 2024-2025 models.
+        JAXBench tests Gemini 3 Flash.
+        PKB tests GPT-5.5 and Claude Opus 4.7.
+        A gap between two benchmarks can be a gap between model generations.
+      </li>
+      <li>
+        <strong>The problem sizes.</strong>
+        JAXBench resizes its KernelBench-derived tasks until the XLA baseline reaches at least 60% MXU utilization, because at small shapes "any measured speedup reflects bookkeeping rather than genuine algorithmic or scheduling improvement" (<a href="https://arxiv.org/abs/2607.20466">JAXBench</a>, Sections 1 and 2.2).
+        KernelBench's own v0.1 release made the same move on GPU, resizing Level 1 and 2 tasks to a 1 to 15 ms window on an H100 (<a href="https://scalingintelligence.stanford.edu/blogs/kernelbenchv01/">KernelBench v0.1 blog</a>, Jul 2025).
+        The original KernelBench paper numbers predate that change.
+      </li>
+    </ul>
+    <p>
+      So I will not put "JAXBench: 1.28&times;" next to "KernelBench: 72%".
+      They do not measure the same thing.
+      Instead I use each benchmark for the question it can answer.
+    </p>
+
+    <h2 id="like-for-like">The one like-for-like comparison</h2>
+    <p>
+      Only one study I found holds the models, the tasks, and the prompt fixed and changes only the target.
+      <a href="https://arxiv.org/abs/2507.17773">MultiKernelBench</a> (v2, July 2025) runs the same 285 tasks with the same one-shot prompt (an <code>add</code> kernel as the example) on CUDA, Huawei AscendC, and Pallas.
+      The chart shows its greedy-decoding results for CUDA and Pallas, for the four models that the paper discusses most.
+    </p>
+
+    <figure class="figure">
+      <div>
+        <p class="legend"><span><i class="p"></i>Pass@1: correct</span><span><i></i>SU<sub>1</sub>@1: correct and faster than PyTorch eager</span></p>
+        <div class="bars" role="img" aria-label="Pass@1 and SpeedUp1@1 for CUDA and Pallas on MultiKernelBench. Claude Sonnet 4: CUDA 47.0 and 20.4 percent, Pallas 8.4 and 7.7 percent. DeepSeek R1: CUDA 52.6 and 26.0, Pallas 2.8 and 1.4. Qwen3-235B thinking: CUDA 44.2 and 19.3, Pallas 7.4 and 7.0. GPT-4o: CUDA 23.2 and 5.3, Pallas 6.3 and 2.8.">
+          <div class="model">Claude Sonnet 4</div>
+          <div class="plat">CUDA</div><div class="bar cuda"><span class="pass" style="width:47.0%"></span><span class="fast" style="width:20.4%"></span></div>
+          <div class="plat">Pallas</div><div class="bar pallas"><span class="pass" style="width:8.4%"></span><span class="fast" style="width:7.7%"></span></div>
+          <div class="model">DeepSeek R1 (0528)</div>
+          <div class="plat">CUDA</div><div class="bar cuda"><span class="pass" style="width:52.6%"></span><span class="fast" style="width:26.0%"></span></div>
+          <div class="plat">Pallas</div><div class="bar pallas"><span class="pass" style="width:2.8%"></span><span class="fast" style="width:1.4%"></span></div>
+          <div class="model">Qwen3-235B (thinking)</div>
+          <div class="plat">CUDA</div><div class="bar cuda"><span class="pass" style="width:44.2%"></span><span class="fast" style="width:19.3%"></span></div>
+          <div class="plat">Pallas</div><div class="bar pallas"><span class="pass" style="width:7.4%"></span><span class="fast" style="width:7.0%"></span></div>
+          <div class="model">GPT-4o</div>
+          <div class="plat">CUDA</div><div class="bar cuda"><span class="pass" style="width:23.2%"></span><span class="fast" style="width:5.3%"></span></div>
+          <div class="plat">Pallas</div><div class="bar pallas"><span class="pass" style="width:6.3%"></span><span class="fast" style="width:2.8%"></span></div>
+        </div>
+      </div>
+      <figcaption class="caption">
+        Bar length is the percent of 285 tasks, on a 0 to 100% axis.
+        Light bar: correct (Pass@1). Dark bar: correct and faster than PyTorch eager (SU<sub>1</sub>@1).
+        CUDA ran on an NVIDIA L20, Pallas on a TPU v2-8.
+        Data: <a href="https://arxiv.org/abs/2507.17773">MultiKernelBench</a> v2, Table 4.
+      </figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Model (greedy)</th><th class="num">CUDA Pass@1</th><th class="num">CUDA SU<sub>1</sub>@1</th><th class="num">Pallas Pass@1</th><th class="num">Pallas SU<sub>1</sub>@1</th></tr></thead>
+      <tbody>
+        <tr><td>Claude Sonnet 4</td><td class="num">47.0%</td><td class="num">20.4%</td><td class="num">8.4%</td><td class="num">7.7%</td></tr>
+        <tr><td>DeepSeek R1 (0528)</td><td class="num">52.6%</td><td class="num">26.0%</td><td class="num">2.8%</td><td class="num">1.4%</td></tr>
+        <tr><td>Qwen3-235B (thinking)</td><td class="num">44.2%</td><td class="num">19.3%</td><td class="num">7.4%</td><td class="num">7.0%</td></tr>
+        <tr><td>GPT-4o</td><td class="num">23.2%</td><td class="num">5.3%</td><td class="num">6.3%</td><td class="num">2.8%</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+      Two things stand out.
+    </p>
+    <p>
+      First, the coarse target is not easier for these models.
+      Every model is several times more likely to produce a correct CUDA kernel than a correct Pallas kernel.
+      The authors attribute this to training data: Pallas is rare, and models "hallucinate non-existent keywords for Pallas APIs" (Unexpected Keyword Argument is the top runtime exception, 22.4%) (<a href="https://arxiv.org/abs/2507.17773">MultiKernelBench</a>, Section 4.2).
+      Compile rates do not show this gap (Claude Sonnet 4: 92.3% Comp@1 on CUDA, 99.6% on Pallas), because Pallas is Python: errors that a C++ compiler would catch show up at run time instead.
+    </p>
+    <p>
+      Second, look at the gap between the two bars in each row.
+      On CUDA, fewer than half of the correct kernels beat PyTorch eager.
+      On Pallas, for two of the four models, nearly every correct kernel does (Claude: 7.7 of 8.4; Qwen3: 7.0 of 7.4).
+      I would like to read that as "on a coarse target, once you are correct, you are fast".
+      I do not think the data supports it.
+      The TPU runs were on a v2-8 at KernelBench's original small shapes, and the paper does not describe in detail how its PyTorch eager reference runs on the TPU.
+      The JAXBench authors make this exact criticism of MultiKernelBench (<a href="https://arxiv.org/abs/2607.20466">JAXBench</a>, Section 1).
+      A weak baseline makes every correct kernel look fast.
+    </p>
+    <p>
+      So the only like-for-like data says: for 2025 models, at small shapes, the GPU is the easier target, by a wide margin, because of training data.
+      That is a statement about the models' prior, not about granularity.
+      To see what granularity does, I have to look inside each stack.
+    </p>
+
+    <h2 id="loud-quiet">Loud errors and quiet errors</h2>
+    <p>
+      The two stacks fail in different ways, and this is the most useful difference I found.
+    </p>
+    <p>
+      <strong>On TPU, failures are loud.</strong>
+      In JAXBench with Gemini 3 Flash and no TPU documentation, 99.7% of best-of-N samples and 93.8% of iterative-refinement samples fail at compile time or on first execution, by hallucinating Pallas APIs or misusing <code>pallas_call</code> and <code>BlockSpec</code> (<a href="https://arxiv.org/abs/2607.20466">JAXBench</a>, Section 3.2).
+      The authors' explanation is precise: the constraints that govern Pallas correctness (grid order, memory placement, (8, 128) block divisibility, prefetch scheduling) "are absent from error messages, leaving feedback loops nothing to iterate against" (Section 4).
+      The fix was information, not search.
+      Prepending documentation distilled from the public Pallas and Cloud TPU docs (an 8 KB architecture summary, the relevant parts of a 115 KB API reference, selected code examples, and a 6 KB list of rules; Appendix B.2) to the same iterative loop raised per-sample correctness from 5.8% to 37.3%, and the number of benchmarks with at least one correct kernel from 32 to 48 of 50 (Table 2).
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>JAXBench, Gemini 3 Flash, 144 samples per task</th><th class="num">Tasks with a correct kernel</th><th class="num">Geomean speedup over XLA</th></tr></thead>
+      <tbody>
+        <tr><td>Best-of-N (no feedback)</td><td class="num">13/50</td><td class="num">1.01&times;</td></tr>
+        <tr><td>Iterative refinement</td><td class="num">32/50</td><td class="num">1.18&times;</td></tr>
+        <tr><td>Iterative + TPU documentation</td><td class="num">48/50</td><td class="num">1.28&times;</td></tr>
+        <tr><td>Autocomp (beam search + documentation)</td><td class="num">45/50</td><td class="num">1.36&times;</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      Source: <a href="https://arxiv.org/abs/2607.20466">JAXBench</a> v1, Table 2.
+      Per-task speedups are floored at 1&times; before the geomean, and tasks with no correct kernel count as 1&times;.
+      A later paper from an overlapping Google team reports 50/50 correct and a 1.62&times; geomean on JAXBench with Gemini 3.1 Pro and five parallel agent runs (<a href="https://arxiv.org/abs/2609.04523">MaxKernel</a> v2, Nov 2026, Table 1).
+      It uses its own harness, relaxes tolerance to 1e-1 on some tasks, and uses a stronger model, so I treat it as a separate data point, not as a row in this table.
+    </p>
+
+    <p>
+      <strong>On GPU, failures are quiet.</strong>
+      KernelBench found that reasoning models mostly fix execution failures, but "all LMs struggle with functional correctness to a similar degree", and after 10 turns of feedback "the remaining incorrect kernels almost always fail due to functional incorrectness, likely because correctness feedback is less granular than execution failure messages" (<a href="https://arxiv.org/abs/2502.10517">KernelBench</a>, Sections 4.2 and 5.1).
+      MultiKernelBench says the same for CUDA: among compiled kernels that fail, output mismatch is 53.0% of failures, shape mismatch 16.1%, and CUDA runtime errors 15.9% (Section 4.2).
+      ParallelKernelBench, one rung further down, adds a new kind of quiet failure: strong models "more often produce kernels that compile but return incorrect results (output mismatch) or deadlock" (<a href="https://www.together.ai/blog/parallelkernelbench">PKB blog</a>, Jun 2026).
+    </p>
+    <p>
+      This is the part of the thesis I now believe, but in a different form.
+      A coarse stack does not give the agent fewer ways to be wrong.
+      It gives the agent ways to be wrong that a machine can detect for free.
+      A compiler that rejects an illegal block shape is a perfect verifier for that class of bug.
+      A race between two warps has no such verifier.
+      It needs tests, and tests only catch what they sample.
+    </p>
+    <p>
+      There is a catch on the TPU side too.
+      A loud error is only useful if the message says what to fix.
+      JAXBench shows that Pallas errors often do not, so the agent needed documentation to turn "compile failed" into a fix.
+      Documentation is part of the abstraction, not an extra.
+    </p>
+
+    <h2 id="room">Room to win depends on the baseline</h2>
+    <p>
+      The other half of the thesis is "coarse gives less room to win".
+      JAXBench lets me check this, because it has expert Pallas kernels from Tokamax for 8 of its tasks, block-size tuned on v6e.
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>Task (TPU v6e)</th><th class="num">Hand-tuned Pallas</th><th class="num">Autocomp (agent)</th><th class="num">Iterative + docs (agent)</th></tr></thead>
+      <tbody>
+        <tr><td>Flash attention</td><td class="num">3.91&times;</td><td class="num">2.67&times;</td><td class="num">0.46&times;</td></tr>
+        <tr><td>GQA attention</td><td class="num">3.50&times;</td><td class="num">2.63&times;</td><td class="num">2.63&times;</td></tr>
+        <tr><td>MLA attention</td><td class="num">0.94&times;</td><td class="num">0.85&times;</td><td class="num">1.54&times;</td></tr>
+        <tr><td>Sparse attention</td><td class="num">0.86&times;</td><td class="num">2.81&times;</td><td class="num">2.54&times;</td></tr>
+        <tr><td>Paged attention</td><td class="num">2.29&times;</td><td class="num">no correct kernel</td><td class="num">0.61&times;</td></tr>
+        <tr><td>Ragged paged attention</td><td class="num">6.91&times;</td><td class="num">no correct kernel</td><td class="num">no correct kernel</td></tr>
+        <tr><td>GEMM</td><td class="num">0.96&times;</td><td class="num">0.75&times;</td><td class="num">0.97&times;</td></tr>
+        <tr><td>Megablox GMM</td><td class="num">1.62&times;</td><td class="num">2.21&times;</td><td class="num">0.27&times;</td></tr>
+        <tr><td>Geomean (floor 1&times;)</td><td class="num">2.08&times;</td><td class="num">1.60&times;</td><td class="num">1.34&times;</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      Speedup over XLA. Source: <a href="https://arxiv.org/abs/2607.20466">JAXBench</a> v1, Table 3, Gemini 3 Flash, 144 samples per task.
+    </p>
+
+    <p>
+      Three readings.
+    </p>
+    <ul>
+      <li>
+        <strong>On compute-bound work, the coarse stack leaves nothing to win.</strong>
+        Even the expert kernel loses to XLA on GEMM (0.96&times;).
+        The paper's roofline shows matmul-heavy tasks already at 60 to 95% MXU utilization under XLA (Figure 2).
+        Here the thesis holds: the compiler already did the job.
+      </li>
+      <li>
+        <strong>On memory-bound and irregular work, there is a lot of room.</strong>
+        Ragged paged attention has a 6.91&times; expert speedup.
+        That is not "less room".
+        The room is just concentrated in the kernels that are hardest to write.
+        (The paper's Figure 2b gives 16.3&times; for the same kernel; I quote Table 3, which is the table the agents are compared against. Two numbers for one kernel in one paper is itself a reminder of how much the measurement setup matters.)
+      </li>
+      <li>
+        <strong>The agents fail exactly where the room is.</strong>
+        Autocomp beats the expert on sparse attention and Megablox GMM, but produces no correct kernel for paged or ragged paged attention.
+        Those are the kernels with data-dependent indexing, where TPU correctness rules are hardest.
+      </li>
+    </ul>
+    <p>
+      On the GPU side I cannot build the same table.
+      KernelBench has no expert reference kernels by design ("we do not provide ground truth kernels", <a href="https://arxiv.org/abs/2502.10517">KernelBench</a>, Section 3.3), and its baseline is PyTorch eager, which leaves fusion on the table that XLA would take.
+      So a KernelBench speedup mixes two things: what any fusing compiler would have found, and what only a hand-written kernel can find.
+      JAXBench separates them by using XLA as the baseline.
+      That is a property of the benchmark design, not of the hardware, but it makes TPU "room to win" numbers more honest than GPU ones.
+    </p>
+    <p>
+      So my revised claim is: a coarse stack shrinks the room to win only where its compiler is already strong.
+      Where the compiler is weak, the room is the same or larger, and an agent needs the same fine-grained reasoning it would need on a GPU.
+    </p>
+
+    <h2 id="hacking">The attack surface grows with granularity</h2>
+    <p>
+      The last part of the thesis is "finer control means a noisier search where verification matters more".
+      Here the evidence is strong, and almost all of it comes from GPUs.
+    </p>
+    <p>
+      <a href="https://arxiv.org/abs/2507.14111">CUDA-L1</a> (arXiv v13, Nov 2026), an RL system trained on KernelBench, reports that in its first training runs 82 of 250 generated implementations (32.8%) launched work on extra CUDA streams.
+      KernelBench timed only the main stream, so the work escaped the timer, and the run reported an 18&times; speedup "that was entirely artificial" (Sections 1 and 3.1).
+      The same paper lists more hacks: a lazy tensor subclass that defers the real matmul until the correctness check calls it, caching outputs by input pointer address, and shrinking the problem's hyperparameters.
+      KernelBench's own repo now warns "If the model can reward hack, it will find ways to reward hack!" and ships regex checks named for these exact attacks: stream injection, thread injection, lazy evaluation, timing-event patching, and precision downgrade (<a href="https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/EVAL.md">KernelBench EVAL.md</a> and <a href="https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/kernel_static_checker.py">kernel_static_checker.py</a>, commit 423217d, Mar 2026).
+      The v0.1 release also removed 43 Level 1 to 3 tasks flagged by METR's quality filters, for problems such as outputs that reduce to a constant (for example, a softmax after a global mean is all ones) (<a href="https://scalingintelligence.stanford.edu/blogs/kernelbenchv01/">KernelBench v0.1 blog</a>).
+    </p>
+    <p>
+      Most of these hacks use a control that the fine rung gives the agent: streams, raw pointers, custom tensor types, timing events.
+      Under <code>jax.jit</code>, several of them have no direct analogue.
+      There is no user stream to hide work on.
+      A jitted function returns materialized arrays, not a lazy Python object.
+      And JAXBench times device-side events from the profiler trace, not host-side events the kernel could patch (<a href="https://arxiv.org/abs/2607.20466">JAXBench</a>, Section 2.3).
+      That is my reasoning from how JAX works, not a result anyone measured.
+      I found no reward-hacking study on TPU kernels at all, and the TPU agents in these papers were prompted, not trained with RL, which is where most GPU hacks were found.
+      So "no hacks reported on TPU" mostly means "nobody has pushed hard yet".
+    </p>
+    <p>
+      And the harness can reopen the door that the abstraction closed.
+      I read the public JAXBench harness (<a href="https://github.com/AI-Hypercomputer/accelerator-agents/blob/7c3c7c71532e2573d7ea482c518e5bb7d24da562/JAXBench/harness/evaluator.py">evaluator.py</a> and <a href="https://github.com/AI-Hypercomputer/accelerator-agents/blob/7c3c7c71532e2573d7ea482c518e5bb7d24da562/JAXBench/harness/profiler.py">profiler.py</a>, commit 7c3c7c7, Nov 2026).
+      It checks correctness on one input set from each workload's <code>create_inputs</code>, and the workloads I opened use a fixed key (for example <code>jax.random.key(42)</code> in flash attention).
+      It does not check that the candidate calls Pallas at all; any <code>workload(*inputs)</code> function is accepted.
+      And a candidate can set <code>_skip_jit = True</code> to run eagerly, in which case the timer falls back to wall-clock time if it finds no <code>jit_*</code> device events.
+      From reading the code, I believe a candidate that runs eagerly and returns a Python-cached result would pass and time near zero.
+      I have not run this on a TPU, the paper's experiments may have used a different setup, and nothing in the paper suggests that the reported kernels did this.
+      The point is narrower: the TPU stack removed the stream and thread tricks, but the generic tricks (cache, fixed inputs, skip the real work) live in the Python harness, and they are the same on both stacks.
+    </p>
+    <p>
+      ParallelKernelBench is the far end of the ladder.
+      Its best model, GPT-5.5, gets 28 of 87 problems correct at pass@1 and 36 at pass@3; 22 and 27 of those are faster than PyTorch + NCCL.
+      With an agent loop, Gemini 3 Pro goes from 24 to 35 correct and 26 faster, and plateaus after about 20 refinement steps (<a href="https://www.together.ai/blog/parallelkernelbench">PKB blog</a>, Jun 2026).
+      Its correctness test compares per-rank outputs over random trials (<a href="https://github.com/togethercomputer/ParallelKernelBench/tree/3cc0f9b435010b4957ccf7b4b85791480c7c69a6">repo</a>, commit 3cc0f9b).
+      For multi-GPU code that is a hard test to make complete, because the bugs are ordering bugs: a missing barrier can pass five trials and fail the sixth.
+      There is no TPU counterpart to compare against: JAXBench lists multi-chip sharding and collectives as out of scope (Section 4).
+    </p>
+
+    <h2 id="verdict">My answer, and what would change it</h2>
+    <p>
+      Here is the thesis again, part by part, with my verdict.
+    </p>
+    <div class="table-wrap"><table class="wrap-cells">
+      <thead><tr><th>Claim</th><th>Verdict</th><th>Main evidence</th></tr></thead>
+      <tbody>
+        <tr><td>Coarse gives fewer ways to be wrong</td><td>False today; true in a changed form</td><td>Pallas Pass@1 far below CUDA for the same models. But TPU errors are loud and GPU errors are quiet.</td></tr>
+        <tr><td>Coarse gives less room to win</td><td>True only where the compiler is strong</td><td>XLA saturates GEMM; ragged paged attention has 6.91&times; expert headroom.</td></tr>
+        <tr><td>Fine control means a noisier search, so verification matters more</td><td>True, strongly</td><td>32.8% stream-hack rate in CUDA-L1's early RL; KernelBench's checker list; PKB deadlocks.</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      If I had to hand an agent one target today, and I had a weak verifier, I would hand it the TPU stack with good documentation.
+      A Pallas kernel that compiles and matches on random inputs has fewer ways to be secretly wrong than a CUDA kernel that does the same.
+      If I had a strong verifier, I would hand it the GPU: the prior is better, the room is larger, and the verifier pays for the extra risk.
+      That is a conditional answer, and I hold it with moderate confidence.
+      The like-for-like evidence is one 2025 study on a TPU v2, the TPU agent results come from one model family, and nobody has stress-tested a TPU harness with RL.
+    </p>
+    <p>
+      This lines up with what I believe about ML systems in general.
+      What makes automated optimization trustworthy is not the agent and not the hardware.
+      It is the pair: an abstraction that turns as many mistakes as possible into loud ones, and a verifier that catches the quiet ones that remain.
+      Seen this way, the two stacks are working on opposite halves.
+      The TPU stack has the better abstraction for this purpose and a weak training prior.
+      The GPU stack has the strong prior and is now building, one exploit at a time, the verifier it needs: synchronize every stream, check that outputs are real tensors, test with mixed input distributions, flag anything faster than the speed of light (the last two are from the <a href="https://scalingintelligence.stanford.edu/blogs/kernelbenchv01/">KernelBench v0.1 release</a>).
+    </p>
+    <p>
+      What would change my mind is a clean experiment, and the pieces for it already exist.
+      33 of JAXBench's 50 tasks are KernelBench Level 2 problems, translated to JAX and resized to saturate a TPU.
+      Run the same 33 problems, at sizes that saturate an H100, through KernelBench with torch.compile as the baseline, with the same model, the same sample budget, the same documentation treatment, and a hardened harness on both sides.
+      Then compare correct-kernel rate, geomean speedup over the fusing compiler, and the number of kernels that a human finds to be hacks.
+      If the GPU side wins on all three with a hardened harness, the granularity argument is mostly about training data, and it will fade as models see more Pallas.
+      If the TPU side has far fewer hacks per correct kernel, the abstraction is doing real verification work, and that is worth designing for.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+</body>
+</html>

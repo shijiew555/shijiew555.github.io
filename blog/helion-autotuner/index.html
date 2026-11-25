@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What Helion's autotuner can and cannot find - Shijie (Jacob) Wang</title>
+<meta name="description" content="How Helion lowers tile-level PyTorch to Triton, how its autotuner searches the config space, and which optimizations live outside that space, with first-hand results from an RTX 5080 (sm120).">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post .diagram { width: 100%; max-width: 640px; height: auto; font-family: "IBM Plex Sans", sans-serif; }
+.post .diagram text { fill: var(--fg); font-size: 15px; }
+.post .diagram .muted { fill: var(--muted); font-size: 13px; }
+.post .diagram .mono { font-family: "IBM Plex Mono", monospace; font-size: 14px; }
+.post .diagram .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+.post .diagram .box-accent { fill: var(--panel); stroke: var(--accent); stroke-width: 2; }
+.post .diagram .box-warm { fill: var(--panel); stroke: var(--warm); stroke-width: 2; }
+.post .diagram .arrow { stroke: var(--muted); stroke-width: 1.5; fill: none; marker-end: url(#hl-arrow); }
+.post .diagram .arrow-accent { stroke: var(--accent); stroke-width: 2; fill: none; marker-end: url(#hl-arrow-accent); }
+.post .diagram .head-accent { fill: var(--accent); font-weight: 600; }
+.post .diagram .head-warm { fill: var(--warm); font-weight: 600; }
+.post .diagram .bar-in { fill: var(--accent); }
+.post .diagram .bar-cmp { fill: var(--warm); }
+.post .diagram .bar-out { fill: var(--muted); }
+.post .diagram .bar-label { fill: var(--panel); font-size: 13px; font-weight: 600; }
+.post .diagram .grid { stroke: var(--line); stroke-width: 1.5; }
+.post pre { overflow-x: auto; }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>What Helion's autotuner can and cannot find</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#kernel">A Helion kernel</a></li>
+        <li><a href="#lowering">From Python to PTX</a></li>
+        <li><a href="#space">The config space</a></li>
+        <li><a href="#search">The search loop</a></li>
+        <li><a href="#sm120">Seeds on a GPU nobody tuned for</a></li>
+        <li><a href="#outside">Inside the space, outside the space</a></li>
+        <li><a href="#next">Next: seeing the pipeline on TPU (planned)</a></li>
+      </ol>
+    </nav>
+
+    <p><a href="https://github.com/pytorch/helion">Helion</a> is a Python-embedded DSL for ML kernels.
+You write PyTorch operations over tiles, and the compiler turns one kernel into hundreds of possible implementations.
+An autotuner then measures them and keeps the fastest.
+The goal of this post is to answer one question precisely: which optimizations can that autotuner find, and which ones are out of its reach?</p>
+    <p>I got to this question from the inside.
+I contributed four autotuner PRs to Helion, all measured on an RTX 5080 (sm120, consumer Blackwell), a GPU that the existing heuristics were not tuned for.
+I use those PRs as evidence below, together with the Helion source at commit <code>29c1bc1</code>.</p>
+
+    <h2 id="kernel">A Helion kernel</h2>
+    <p>This is the matmul from the <a href="https://github.com/pytorch/helion#example">Helion README</a>:</p>
+<pre><code class="language-python">@helion.kernel()
+def matmul(x: torch.Tensor, y: torch.Tensor) -&gt; torch.Tensor:
+    m, k = x.size()
+    k, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+
+    return out</code></pre>
+    <p>Code outside the <code>for</code> loops runs on the host as normal PyTorch.
+The outer <code>hl.tile</code> loop becomes the launch grid, and the inner one becomes a loop inside the kernel.
+Nothing in the source says how big a tile is, in which order the tiles run, how memory is addressed, or how many warps a program uses.
+Helion leaves those decisions open, and the autotuner fills them in.</p>
+    <p>The important point: the kernel author fixes the <em>algorithm</em> (a blocked matmul with an fp32 accumulator), and the autotuner picks the <em>schedule</em>.
+Most of this post is about where exactly that line falls.</p>
+
+    <h2 id="lowering">From Python to PTX</h2>
+    <p>Helion does not trace the kernel by running it.
+<code>KernelCompiler.compile</code> in <code>helion/_compiler/kernel_compiler.py</code> parses the function source into an extended Python AST, unrolls static loops, runs type propagation with fake tensors, finalizes the <code>ConfigSpec</code>, and lowers the device code to Device IR.
+Device IR is a set of FX graphs, one per loop body.
+PyTorch operations inside those graphs are lowered with <a href="https://github.com/pytorch/pytorch/tree/main/torch/_inductor">TorchInductor</a>'s lowerings, which is why <code>torch.addmm</code> or <code>softmax</code> just work inside a tile.</p>
+    <p>All of that happens once per <code>bind</code> (one input signature).
+The config enters only after it.
+<code>BoundKernel.to_code(config)</code> calls <code>generate_ast(host_function, config)</code>, which prints a Python module with a <code>@triton.jit</code> kernel and a host launcher.
+<code>compile_config</code> loads that module through Inductor's <code>PyCodeCache</code>, and from there the normal Triton compiler takes over: Triton IR, TritonGPU IR, LLVM IR, PTX, and finally <code>ptxas</code> to a cubin.</p>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 600 560" role="img" aria-labelledby="f1t">
+        <title id="f1t">Helion lowering path from Python source to cubin, with the config entering at code generation.</title>
+        <defs>
+          <marker id="hl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill: var(--muted)"/></marker>
+          <marker id="hl-arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill: var(--accent)"/></marker>
+        </defs>
+        <text x="20" y="22" class="muted">once per bind (input signature)</text>
+        <rect class="box" x="20" y="32" width="360" height="48" rx="6"/>
+        <text x="36" y="61">@helion.kernel Python source</text>
+        <path class="arrow" d="M200 80V100"/>
+        <rect class="box" x="20" y="102" width="360" height="62" rx="6"/>
+        <text x="36" y="128">ExtendedAST, static unroll,</text>
+        <text x="36" y="150">type propagation (fake tensors)</text>
+        <path class="arrow" d="M200 164V184"/>
+        <rect class="box" x="20" y="186" width="360" height="62" rx="6"/>
+        <text x="36" y="212">Device IR: FX graph per loop,</text>
+        <text x="36" y="234">ops via Inductor lowerings</text>
+        <rect class="box-accent" x="400" y="186" width="180" height="62" rx="6"/>
+        <text x="414" y="212" class="head-accent">ConfigSpec</text>
+        <text x="414" y="234" class="muted">knobs + seeds</text>
+        <line class="grid" x1="20" y1="270" x2="580" y2="270" stroke-dasharray="4 4"/>
+        <text x="20" y="292" class="muted">once per candidate config</text>
+        <path class="arrow" d="M200 248V304"/>
+        <rect class="box-accent" x="400" y="304" width="180" height="48" rx="6"/>
+        <text x="414" y="333" class="head-accent">Config</text>
+        <path class="arrow-accent" d="M490 248V302"/>
+        <path class="arrow-accent" d="M400 328H382"/>
+        <rect class="box" x="20" y="306" width="360" height="44" rx="6"/>
+        <text x="36" y="333" class="mono">generate_ast(host_fn, config)</text>
+        <path class="arrow" d="M200 350V370"/>
+        <rect class="box" x="20" y="372" width="360" height="44" rx="6"/>
+        <text x="36" y="399">Triton source + host launcher</text>
+        <path class="arrow" d="M200 416V436"/>
+        <rect class="box" x="20" y="438" width="360" height="62" rx="6"/>
+        <text x="36" y="464">Triton compiler: TTIR, TTGIR,</text>
+        <text x="36" y="486">LLVM IR, PTX</text>
+        <path class="arrow" d="M200 500V518"/>
+        <rect class="box" x="20" y="520" width="360" height="36" rx="6"/>
+        <text x="36" y="543">ptxas: cubin</text>
+      </svg>
+      <figcaption class="caption">The kernel is analyzed once per input signature. Each candidate config re-runs only the steps below the dashed line: code generation and the full Triton toolchain. So a candidate is cheap to describe, but each one still costs a Triton compile to measure.</figcaption>
+    </figure>
+
+    <p>Triton is the default backend, not the only one.
+The README also lists CuTe DSL, TileIR, Pallas (TPU), Gluon, Metal and FlyDSL, and each one adds or replaces backend-specific knobs.
+I stay with Triton until the last section.</p>
+
+    <h2 id="space">The config space</h2>
+    <p>The <code>ConfigSpec</code> is not a fixed list.
+The compiler derives it from the kernel: one block size per tiled dimension, one loop order per multi-dimensional <code>hl.tile</code>, one entry per inner loop for the <code>tl.range</code> options, and one entry per load or store for indexing.
+These are the main Triton knobs (definitions in <code>helion/autotuner/config_spec.py</code> and <code>helion/runtime/config.py</code>):</p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>knob</th><th>one entry per</th><th>what it changes in the Triton code</th></tr></thead>
+      <tbody>
+        <tr><td><code>block_sizes</code></td><td>tiled dim</td><td>tile shape, so registers, smem and grid size</td></tr>
+        <tr><td><code>loop_orders</code>, <code>flatten_loops</code></td><td>multi-dim <code>hl.tile</code></td><td>tile iteration order, or one flat index</td></tr>
+        <tr><td><code>reduction_loops</code></td><td>reduction dim</td><td><code>None</code>: whole row in one tile; int: a loop over chunks</td></tr>
+        <tr><td><code>pid_type</code></td><td>kernel</td><td><code>flat</code>, <code>xyz</code>, <code>persistent_blocked</code>, <code>persistent_interleaved</code></td></tr>
+        <tr><td><code>l2_groupings</code></td><td>grid</td><td>PID swizzle for L2 reuse; 1 is off</td></tr>
+        <tr><td><code>indexing</code></td><td>load or store</td><td><code>pointer</code>, <code>block_ptr</code>, <code>tensor_descriptor</code> (TMA)</td></tr>
+        <tr><td><code>load_eviction_policies</code></td><td>load</td><td>none, <code>evict_first</code>, <code>evict_last</code></td></tr>
+        <tr><td><code>num_warps</code>, <code>num_stages</code></td><td>kernel</td><td>Triton launch options</td></tr>
+        <tr><td><code>range_*</code></td><td>inner loop</td><td><code>tl.range</code> unroll, stages, multi-buffer, flatten, warp specialization</td></tr>
+        <tr><td><code>static_ranges</code></td><td>static loop</td><td><code>tl.static_range</code> instead of <code>tl.range</code></td></tr>
+      </tbody>
+    </table></div>
+
+    <p>Two details matter for the rest of the post.
+First, the space is per kernel, per backend and per device.
+For example, the README says warp specialization is offered only on Blackwell or newer CUDA devices when a setting enables it, and <code>tensor_descriptor</code> needs Hopper or newer.
+Second, the author can widen the space.
+<code>hl.register_block_size</code> exposes a block size that the code uses in more than one loop, and <code>hl.register_tunable</code> adds an integer, boolean or enum knob that the kernel reads.
+So "outside the config space" really means "outside the space the compiler derives, unless the author adds a knob for it".</p>
+
+    <h2 id="search">The search loop</h2>
+    <p>When a kernel runs for the first time without a fixed config, Helion builds an autotuner in <code>default_autotuner_fn</code> (<code>helion/runtime/settings.py</code>).
+The default class is <code>LFBOTreeSearch</code>, a likelihood-free Bayesian optimization search (<a href="https://arxiv.org/abs/2206.13035">Song et al., 2022</a>) with a random forest as the surrogate.
+<code>HELION_AUTOTUNER</code> selects others: pattern search, differential evolution, random search, a finite list, and LLM-guided variants.</p>
+    <p>The loop, from the docstring of <code>LFBOTreeSearch</code> in <code>surrogate_pattern_search.py</code>:</p>
+    <ol>
+      <li>Benchmark an initial population: random configs, plus the compiler's seed configs.</li>
+      <li>Fit a random forest <em>classifier</em> that labels configs "good" (faster than a quantile threshold) or "bad". Because it is a classifier and not a regressor, configs that time out or fail the accuracy check still teach it something.</li>
+      <li>Make neighbors of the best configs. After the first generation, it walks the decision path of one random tree and greedily changes only the parameters that tree splits on.</li>
+      <li>Score the neighbors with the full forest, penalize ones that are too similar to each other, benchmark the top ones, refit, and repeat.</li>
+    </ol>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 600 400" role="img" aria-labelledby="f2t">
+        <title id="f2t">The LFBOTreeSearch loop, with compiler seeds feeding the first population.</title>
+        <rect class="box-warm" x="20" y="20" width="270" height="62" rx="6"/>
+        <text x="34" y="46" class="head-warm">compiler seeds</text>
+        <text x="34" y="68" class="muted">heuristics per backend + arch</text>
+        <rect class="box" x="310" y="20" width="270" height="62" rx="6"/>
+        <text x="324" y="46">random configs</text>
+        <text x="324" y="68" class="muted">sampled from ConfigSpec</text>
+        <path class="arrow" d="M155 82V118"/>
+        <path class="arrow" d="M445 82V118"/>
+        <rect class="box-accent" x="20" y="120" width="545" height="50" rx="6"/>
+        <text x="34" y="151">compile + benchmark (accuracy check, timeouts)</text>
+        <path class="arrow" d="M290 170V196"/>
+        <rect class="box" x="20" y="198" width="545" height="50" rx="6"/>
+        <text x="34" y="229">fit random forest: good vs bad</text>
+        <path class="arrow" d="M290 248V274"/>
+        <rect class="box" x="20" y="276" width="545" height="50" rx="6"/>
+        <text x="34" y="307">tree-guided neighbors, scored, top-k picked</text>
+        <path class="arrow" d="M565 301H588V145H570"/>
+        <path class="arrow" d="M290 326V352"/>
+        <text x="302" y="346" class="muted">budget spent</text>
+        <rect class="box-accent" x="20" y="354" width="545" height="40" rx="6"/>
+        <text x="34" y="380">best config, written to the autotune cache</text>
+      </svg>
+      <figcaption class="caption">The default search. Seeds from compiler heuristics enter the first population next to random configs. With autotuning off there is no loop at all: Helion runs one config, which is either a promoted seed or the generic base default.</figcaption>
+    </figure>
+
+    <p>My smallest PR lives in this loop.
+The random forest comes from scikit-learn, but Helion imported scikit-learn (and with it SciPy) at <code>import helion</code> time, only to check that it was installed.
+<a href="https://github.com/pytorch/helion/pull/4430">#4430</a> checks with <code>importlib.util.find_spec</code> instead and imports the forest classes only when a surrogate is first fit.
+On my machine, <code>import helion</code> (after <code>import torch</code>) went from a median of 1.493 s to 1.067 s: 0.426 s (28.5%) faster for every process that does not autotune.
+It does not make autotuning faster, and the PR says so.</p>
+
+    <p>The step that matters more than it looks is step 1.
+The search starts from the seeds, and with autotuning off (<code>HELION_AUTOTUNE_EFFORT=none</code>) a seed is the <em>only</em> thing between you and the generic default config.
+In <code>helion/_compiler/autotuner_heuristics/registry.py</code>, each heuristic has <code>is_eligible</code> (does it fire for this kernel and device), <code>get_seed_config</code>, and <code>PROMOTE_TARGETS</code>: the arches where its seed also becomes the autotune-off default.
+The README warns that the base default "is slow and not intended for production or performance testing".
+On a GPU where no heuristic fires, that slow default is what you get.</p>
+
+    <h2 id="sm120">Seeds on a GPU nobody tuned for</h2>
+    <p>The Triton heuristics in Helion were tuned on H100 (sm90) and B200 (sm100).
+On my RTX 5080 (sm120) I found three places where that left a large gap.
+All numbers below come from my PRs: fp16 unless stated, inputs rotated through 512 MB of copies so the L2 is cold, median of alternating rounds, in microseconds.
+I used Claude Code to help prepare these PRs, and I reviewed every change and result.</p>
+
+    <h3>Pointwise: the seed existed but was not promoted</h3>
+    <p>Helion already made a pointwise seed on every GPU, but only sm90 and sm100 were on its promotion list.
+<a href="https://github.com/pytorch/helion/pull/4431">#4431</a> adds sm120 to <code>TritonPointwiseSeedHeuristic.PROMOTE_TARGETS</code>.
+The seed itself does not change, and it sizes its grid from the SM count of the device.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>kernel, shape</th><th class="num">eager</th><th class="num">base default</th><th class="num">new default</th><th class="num">new/base</th></tr></thead>
+      <tbody>
+        <tr><td>add 4096x4096</td><td class="num">121.6</td><td class="num">157.9</td><td class="num">123.6</td><td class="num">0.78</td></tr>
+        <tr><td>add 1048576</td><td class="num">9.3</td><td class="num">26.4</td><td class="num">9.2</td><td class="num">0.35</td></tr>
+        <tr><td>geglu 4096x4096</td><td class="num">174.3</td><td class="num">310.9</td><td class="num">122.1</td><td class="num">0.39</td></tr>
+      </tbody>
+    </table></div>
+    <p>The base default uses small blocks.
+On add 4096x4096 it moves 637 GB/s, against 814 GB/s for the seed.
+In a second check of 27 other pointwise cases (broadcast, strided, 3-D and 4-D, int32, fp64, swiglu, rope, dropout), new/base ranged from 0.15 (rope) to 1.00, and no case got slower.</p>
+    <p>I also looked at promoting the narrow reduction seed on sm120, and decided not to.
+With a hot L2 it looked 0.35x to 0.71x of the base time.
+With a cold L2 the result was mixed, and softmax 64x32768 got 1.2x to 1.4x slower.
+I suspect that <code>evict_last</code> lines survive the benchmark's cache flush, but I did not measure that directly.
+The lesson I took: an autotuner is only as honest as the benchmark it runs.</p>
+
+    <h3>User-tiled reductions: no seed at all</h3>
+    <p><code>softmax_two_pass</code> in <code>examples/softmax.py</code> writes its own loops: an outer <code>hl.tile</code> over rows and inner <code>hl.tile</code> loops over the reduced axis.
+The tuned <code>TritonReductionHeuristic</code> ran only on sm90 and sm100, and the fallback heuristic seeds only reductions that Helion loops itself.
+So on sm120 this kernel got no seed, and the search started from <code>block_sizes=[32, 32]</code>.
+<a href="https://github.com/pytorch/helion/pull/4432">#4432</a> lets the tuned heuristic seed user-tiled reductions on every CUDA arch, keeps promotion on sm90 and sm100 only, and replaces the fixed sm90 occupancy limits with limits per compute capability (1536 threads and 24 CTAs per SM on sm120).</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>kernel, shape</th><th class="num">eager</th><th class="num">base default</th><th class="num">seed</th></tr></thead>
+      <tbody>
+        <tr><td>softmax_two_pass 4096x4096</td><td class="num">116.8</td><td class="num">158.2</td><td class="num">83.3</td></tr>
+        <tr><td>softmax_two_pass 256x8192</td><td class="num">18.7</td><td class="num">178.2</td><td class="num">10.2</td></tr>
+        <tr><td>softmax_two_pass 64x32768</td><td class="num">14.2</td><td class="num">694.2</td><td class="num">12.2</td></tr>
+        <tr><td>softmax_bwd 4096x4096</td><td class="num">-</td><td class="num">383.0</td><td class="num">124.3</td></tr>
+      </tbody>
+    </table></div>
+    <p>On sm120 this seed is only a search candidate, not the default.
+That was a deliberate scope choice: the heuristic's constants come from sm90 and sm100, and I wanted the search, not my guess, to have the last word.</p>
+
+    <h3>Matmul: a formula that does not fit in shared memory</h3>
+    <p>This one is still open (<a href="https://github.com/pytorch/helion/pull/4578">#4578</a>).
+No Triton matmul heuristic ran on sm120, so with autotuning off a matmul used <code>block_sizes=[16, 16, 16]</code>, 4 warps, 1 stage: 1116 us for 2048<sup>3</sup> fp16, against 167 us for <code>torch.mm</code>.</p>
+    <p>sm120 has no WGMMA and no tcgen05.
+Its dots use warp-level <code>mma.sync</code> with the fp32 accumulator in registers, which is the resource picture that the sm90 formula already assumes.
+The difference is shared memory: 101376 B per CTA, against 232448 B on sm90.
+With the sm90 budget, the formula picks <code>[128, 256, 64]</code> at 4 stages, which needs 147 to 164 KB and fails with <code>OutOfResources</code>.
+The new <code>TritonSm120FormulaMatmulHeuristic</code> is the sm90 formula with <code>SMEM_BUDGET = 101376</code>, plus a cap of 4 stages when the grid is larger than one wave of SMs, because a deep operand ring there costs a resident CTA.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>case</th><th class="num">torch.mm</th><th class="num">base default</th><th class="num">new default</th><th class="num">new/mm</th></tr></thead>
+      <tbody>
+        <tr><td>fp16 2048x2048x2048</td><td class="num">166.7</td><td class="num">1116.1</td><td class="num">198.9</td><td class="num">1.19</td></tr>
+        <tr><td>fp16 4096x4096x4096</td><td class="num">1199.3</td><td class="num">6604.5</td><td class="num">1218.5</td><td class="num">1.02</td></tr>
+        <tr><td>fp16 64x4096x4096</td><td class="num">65.3</td><td class="num">205.6</td><td class="num">47.2</td><td class="num">0.72</td></tr>
+        <tr><td>fp32 2048x2048x2048</td><td class="num">471.9</td><td class="num">1106.6</td><td class="num">382.8</td><td class="num">0.81</td></tr>
+      </tbody>
+    </table></div>
+    <p>The stage cap is a hardware fact that the generic formula did not know.
+For the <code>[128, 128, 32]</code> tile, 4 stages against 6 was 196 against 210 us at 2048<sup>3</sup>, and 11918 against 13627 us at 8192<sup>3</sup>.
+Within one wave the deeper ring wins (32.8 against 38.4 us at 512x4096x512), so the cap applies only past one wave.</p>
+    <p>What the three PRs have in common: none of them added a knob.
+Every fast config above was already inside the config space.
+The gap was in <em>which point of the space you start from</em>, and on a new arch, someone has to write that knowledge down.</p>
+
+    <h2 id="outside">Inside the space, outside the space</h2>
+    <p>With the mechanics in place, here is the split as I now see it.</p>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 600 430" role="img" aria-labelledby="f3t">
+        <title id="f3t">Two columns: optimizations inside Helion's config space, and optimizations outside it.</title>
+        <rect class="box-accent" x="5" y="10" width="290" height="412" rx="8"/>
+        <text x="20" y="40" class="head-accent">inside: autotuner can find</text>
+        <text x="20" y="76">tile shape per dim</text>
+        <text x="20" y="104">loop order, flattening</text>
+        <text x="20" y="132">persistent vs looped reduction</text>
+        <text x="20" y="160">PID mapping, persistence</text>
+        <text x="20" y="188">L2 swizzle groups</text>
+        <text x="20" y="216">pointer / block_ptr / TMA</text>
+        <text x="20" y="244">eviction policy per load</text>
+        <text x="20" y="272">warps, stages, unroll</text>
+        <text x="20" y="300">warp specialization</text>
+        <text x="20" y="328">author knobs (register_tunable)</text>
+        <text x="20" y="370" class="muted">but only as well as the seeds,</text>
+        <text x="20" y="390" class="muted">the search budget and the</text>
+        <text x="20" y="410" class="muted">benchmark allow</text>
+        <rect class="box-warm" x="305" y="10" width="290" height="412" rx="8"/>
+        <text x="320" y="40" class="head-warm">outside: decided elsewhere</text>
+        <text x="320" y="76">the algorithm</text>
+        <text x="320" y="98" class="muted">online vs one-tile softmax</text>
+        <text x="320" y="132">numerics</text>
+        <text x="320" y="154" class="muted">fast_math, dtypes, accumulators</text>
+        <text x="320" y="188">fusion across kernels</text>
+        <text x="320" y="210" class="muted">Inductor, or the author</text>
+        <text x="320" y="244">which backend</text>
+        <text x="320" y="266" class="muted">no search across backends</text>
+        <text x="320" y="300">hardware the backend hides</text>
+        <text x="320" y="322" class="muted">instructions Triton picks</text>
+        <text x="320" y="356">input layout and shapes</text>
+        <text x="320" y="378" class="muted">fixed before the kernel runs</text>
+      </svg>
+      <figcaption class="caption">Left: decisions the compiler turns into config entries. Right: decisions that are fixed before the autotuner sees the kernel. The muted note on the left is the main lesson of my sm120 PRs.</figcaption>
+    </figure>
+
+    <h3>The algorithm</h3>
+    <p><code>examples/softmax.py</code> shows this best.
+<code>softmax</code> calls <code>torch.nn.functional.softmax</code> on a tile of rows.
+For that kernel the autotuner can choose <code>reduction_loops</code>: <code>None</code> keeps the whole row in one tile, and an integer turns it into a loop over chunks.
+But <code>softmax_two_pass</code>, which keeps a running max and a rescaled running sum (the online softmax trick), is a <em>different kernel</em> that a person wrote.
+No config value turns one into the other.
+The same holds for split-K against a single K loop, or for a flash-attention style rewrite: the dataflow is in the source, and Helion keeps it.</p>
+    <p>I think this is the right scope.
+Changing the algorithm changes the numerics, and a search that can silently change numerics needs a much stronger verifier than "matches a baseline within a tolerance".</p>
+
+    <h3>Numerics</h3>
+    <p>Precision choices are kernel settings or source, not config entries.
+<code>fast_math=True</code>, which the softmax examples set, allows approximate exp and division.
+The accumulator dtype is in the source (<code>hl.zeros(..., dtype=torch.float32)</code>).
+The autotuner checks each candidate's output against a baseline, which only works because candidates are not allowed to change these.</p>
+
+    <h3>Fusion across kernels</h3>
+    <p>The autotuner tunes one kernel at a time.
+Whether a Helion kernel absorbs the ops around it is another system's decision.
+Under <code>torch.compile</code>, the <code>torch_compile_fusion</code> setting (off by default) lets Inductor fuse prologues and epilogues into a Helion kernel, and <code>autotune_with_torch_compile_fusion</code> makes the autotuner benchmark the fused kernel.
+There is also an Inductor backend (<code>helion.inductor</code>) in which Inductor emits each of its kernels as Helion.
+In both cases Inductor chooses what to fuse, and Helion's search tunes the result.</p>
+
+    <h3>The backend and the hardware it hides</h3>
+    <p>The <a href="https://github.com/pytorch/helion/blob/main/docs/backends.md">backend guide</a> says it directly: Helion "tunes configurations within that backend, and does not search across backends".
+A config is a set of options for one code generator.
+On the Triton backend, the instruction that computes a <code>tl.dot</code> is Triton's choice, not a knob.
+The sm120 matmul is a clear case.
+No knob can ask for WGMMA on a GPU that does not have it.
+And a config that needs more shared memory than the device has simply fails to compile: the sm90 formula's tile failed with <code>OutOfResources</code>.
+The heuristic learned the 101376 B budget because a person read the device limits and the failing compile.</p>
+
+    <h3>Inside the space, but hard to reach</h3>
+    <p>This is the category I find most interesting, because it is where better tooling helps most.
+In #4578, <code>l2_groupings=8</code> brings 8192<sup>3</sup> from 1.34x to about 1.0x of <code>torch.mm</code>, but it is neutral or slower at 2048<sup>3</sup> and 4096<sup>3</sup>.
+At 2048<sup>3</sup>, a <code>[64, 64, 64]</code> tile (168 us) beats the formula's <code>[128, 128, 32]</code> (199 us).
+Both configs are in the space, so a search can find them.
+The formula, which is all you run with autotuning off, does not.
+Every seed heuristic is a compressed guess about where good configs are, and that guess is only valid on the hardware it was fit on.</p>
+
+    <h2 id="next">Next: seeing the pipeline on TPU (planned)</h2>
+    <p>The question "what did the compiler actually do?" gets harder on other backends.
+Helion has a Pallas backend for Google TPUs, in beta (<code>helion/_compiler/pallas/</code>).
+It emits a <code>pl.pallas_call</code> kernel, and it has its own knobs for inner loops.
+<code>pallas_loop_type</code> chooses between <code>emit_pipeline</code> (Pallas's <code>pltpu.emit_pipeline</code>, which moves tiles between HBM and VMEM for you), <code>fori_loop</code> (manual <code>pltpu.make_async_copy</code> DMAs with semaphores), and <code>unroll</code>.
+Other knobs set buffer counts and how many tiles one DMA moves (<code>pallas_emit_pipeline_group_size</code>).</p>
+    <p>These knobs change <em>when</em> data moves relative to compute, and that is hard to see in the generated source.
+Helion already has a timeline for GPU megakernels (the <code>megakernel_timeline</code> setting), but I did not find an equivalent view for the Pallas pipeline.
+My next planned project is a visualizer for the pipeline that Helion generates on TPU: DMA in, compute and DMA out per tile, and where they overlap.
+The goal is to make a generated kernel explainable, and to make it easier to verify that a config does what its name says.
+I have not started the code yet.</p>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 600 220" role="img" aria-labelledby="f4t">
+        <title id="f4t">Illustration of a double-buffered pipeline timeline with DMA in, compute and DMA out rows. Stages of neighboring tiles overlap.</title>
+        <text x="10" y="59">DMA in</text>
+        <text x="10" y="109">compute</text>
+        <text x="10" y="159">DMA out</text>
+        <line class="grid" x1="100" y1="182" x2="590" y2="182"/>
+        <text x="100" y="206" class="muted">time (illustration)</text>
+        <rect class="bar-in" x="100" y="40" width="80" height="28" rx="3"/><text x="132" y="59" class="bar-label">t0</text>
+        <rect class="bar-in" x="182" y="40" width="80" height="28" rx="3"/><text x="214" y="59" class="bar-label">t1</text>
+        <rect class="bar-in" x="292" y="40" width="80" height="28" rx="3"/><text x="324" y="59" class="bar-label">t2</text>
+        <rect class="bar-in" x="402" y="40" width="80" height="28" rx="3"/><text x="434" y="59" class="bar-label">t3</text>
+        <rect class="bar-cmp" x="182" y="90" width="108" height="28" rx="3"/><text x="228" y="109" class="bar-label">t0</text>
+        <rect class="bar-cmp" x="292" y="90" width="108" height="28" rx="3"/><text x="338" y="109" class="bar-label">t1</text>
+        <rect class="bar-cmp" x="402" y="90" width="108" height="28" rx="3"/><text x="448" y="109" class="bar-label">t2</text>
+        <rect class="bar-out" x="292" y="140" width="60" height="28" rx="3"/><text x="314" y="159" class="bar-label">t0</text>
+        <rect class="bar-out" x="402" y="140" width="60" height="28" rx="3"/><text x="424" y="159" class="bar-label">t1</text>
+        <rect class="bar-out" x="512" y="140" width="60" height="28" rx="3"/><text x="534" y="159" class="bar-label">t2</text>
+      </svg>
+      <figcaption class="caption">Illustration only, not measured data. A double-buffered pipeline: while tile t1 computes, t2 loads and t0 writes back. The planned visualizer would draw this view from the kernel that Helion actually generates, so a gap in the overlap is visible at a glance.</figcaption>
+    </figure>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

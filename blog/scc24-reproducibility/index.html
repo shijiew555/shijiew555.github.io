@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reproducing an I/O optimization on someone else's cluster - Shijie (Jacob) Wang</title>
+<meta name="description" content="How we reproduced DataLife's data-staging optimization for the 1000 Genomes workflow at the SC24 reproducibility challenge, and why the trend moved to our cluster but the 15x did not.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+  .post .svg-scroll { overflow-x: auto; }
+  .post .svg-scroll svg { display: block; width: 100%; min-width: 560px; height: auto; }
+  .post svg text { font-family: var(--f-sans); font-size: 13px; fill: var(--fg); }
+  .post svg text.small { font-size: 11.5px; fill: var(--muted); }
+  .post svg text.mono { font-family: var(--f-mono); font-size: 12px; }
+  .post svg text.title { font-weight: 600; font-size: 14px; }
+  .post svg .task { fill: var(--panel); stroke: var(--fg); stroke-width: 1.2; }
+  .post svg .data { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+  .post svg .edge { stroke: var(--muted); stroke-width: 1.2; fill: none; }
+  .post svg .hot { stroke: var(--warm); stroke-width: 1.6; fill: none; }
+  .post svg .cool { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+  .post svg .tree { fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .post svg .node { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+  .post svg .fs { fill: var(--warm-soft); stroke: var(--warm); stroke-width: 1.2; }
+  .post svg .ram { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+  .post svg .axis { stroke: var(--muted); stroke-width: 1; }
+  .post svg .gridline { stroke: var(--line); stroke-width: 1; }
+  .post svg .k2 { stroke: var(--muted); stroke-width: 2; fill: none; }
+  .post svg .k5 { stroke: var(--warm); stroke-width: 2; fill: none; }
+  .post svg .k20 { stroke: var(--accent); stroke-width: 2; fill: none; }
+  .post svg .m-edge { fill: var(--muted); }
+  .post svg .m-hot { fill: var(--warm); }
+  .post svg .m-cool { fill: var(--accent); }
+  .post .table-wrap td.wrap { white-space: normal; min-width: 14em; }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Reproducing an I/O optimization on someone else's cluster</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#workflow">The workflow and its data flow</a></li>
+        <li><a href="#datalife">What DataLife measures</a></li>
+        <li><a href="#placement">Where the data lives, before and after</a></li>
+        <li><a href="#reproduction">Our reproduction</a></li>
+        <li><a href="#why">Why the trend moved but the number did not</a></li>
+        <li><a href="#takeaways">What I would put in an artifact now</a></li>
+      </ol>
+    </nav>
+
+    <p>
+      At the SC24 Student Cluster Competition in Atlanta, I led my team's part of the Reproducibility Challenge.
+      The task was to take a published HPC paper, run its experiments on our own competition cluster inside the 48-hour competition window, and write down what held up and what did not.
+      The paper that year was <a href="https://doi.org/10.1145/3581784.3607104">"Data Flow Lifecycles for Optimizing Workflow Coordination"</a> by Lee et al. from PNNL and Illinois Tech (SC23), which introduces a tool called DataLife.
+      Our write-up, <a href="https://doi.org/10.1109/TPDS.2025.3648438">"Critique of 'Data Flow Lifecycles for Optimizing Workflow Coordination' by SCC Team From UC San Diego"</a>, was accepted by IEEE Transactions on Parallel and Distributed Systems.
+    </p>
+    <p>
+      This post is about the HPC side of that work: what the optimization does to the data path of a real workflow, where the bytes live before and after, and why the speedup on our cluster had the same shape as the paper's but a very different size.
+      The short version: moving a workflow's intermediate files off the shared parallel file system and onto node-local RAM-disk and SSD reproduced cleanly as a trend, and we measured a 2.0&times; speedup from it.
+      The paper reports 15&times; on its own cluster.
+      Both numbers are correct, and the gap between them is the most useful thing I learned.
+    </p>
+
+    <h2 id="workflow">The workflow and its data flow</h2>
+    <p>
+      The case study we reproduced is the <a href="https://github.com/pegasus-isi/1000genome-workflow">1000 Genomes workflow</a>.
+      The 1000 Genomes project studied the genomes of 2504 people from 26 populations, and the workflow computes how mutations overlap between individuals and populations.
+      DataLife's paper uses a proxy version with five tasks, which it abbreviates as follows:
+    </p>
+    <ul>
+      <li><strong>indiv</strong> (individuals): parse one chunk of a chromosome's variant file.</li>
+      <li><strong>merge</strong> (individuals_merge): gather the outputs of all indiv tasks of one chromosome into one compressed tar file.</li>
+      <li><strong>sift</strong> (sifting): pull out the variants that have a SIFT score, from a separate annotation input.</li>
+      <li><strong>freq</strong> (frequency) and <strong>mutat</strong> (mutation_overlap): per-population analyses that read the merged file and the sifted file.</li>
+    </ul>
+    <p>
+      The shape of the data flow matters more than the biology.
+      Each chromosome file fans out to many indiv tasks that each read a disjoint chunk.
+      Their many small outputs fan back in to one merge task.
+      The merged file then fans out again to the per-population freq and mutat tasks.
+      In the paper's experiment the problem size is 30, so each chromosome gets 30 indiv tasks, and 10 chromosomes give 300 indiv tasks in total.
+    </p>
+
+    <figure class="figure">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 640 310" role="img" aria-labelledby="dag-title dag-desc">
+        <title id="dag-title">Data flow of the 1000 Genomes workflow for one chromosome</title>
+        <desc id="dag-desc">The chromosome file and columns file fan out to 30 indiv tasks. Their small outputs fan in to one merge task. The merged file and the sifted file fan out to per-population freq and mutat tasks. A dashed outline marks the whole set as one caterpillar tree.</desc>
+        <defs>
+          <marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="m-edge"/></marker>
+        </defs>
+        <rect class="tree" x="8" y="8" width="624" height="294" rx="12"/>
+        <text class="small" x="20" y="26">one caterpillar tree = one chromosome (the paper finds 10, one per chromosome)</text>
+
+        <!-- inputs -->
+        <rect class="data" x="20" y="60" width="86" height="28" rx="14"/><text x="63" y="79" text-anchor="middle" class="mono">chr1</text>
+        <rect class="data" x="20" y="130" width="86" height="28" rx="14"/><text x="63" y="149" text-anchor="middle" class="mono">columns</text>
+
+        <!-- indiv tasks -->
+        <rect class="task" x="150" y="40" width="80" height="26"/><text x="190" y="58" text-anchor="middle">indiv 1</text>
+        <rect class="task" x="150" y="80" width="80" height="26"/><text x="190" y="98" text-anchor="middle">indiv 2</text>
+        <text x="190" y="128" text-anchor="middle">...</text>
+        <rect class="task" x="150" y="140" width="80" height="26"/><text x="190" y="158" text-anchor="middle">indiv 30</text>
+
+        <path class="edge" d="M106,74 L150,53" marker-end="url(#a1)"/>
+        <path class="edge" d="M106,74 L150,93" marker-end="url(#a1)"/>
+        <path class="edge" d="M106,74 L150,153" marker-end="url(#a1)"/>
+        <path class="edge" d="M106,144 L150,56" marker-end="url(#a1)"/>
+        <path class="edge" d="M106,144 L150,96" marker-end="url(#a1)"/>
+        <path class="edge" d="M106,144 L150,153" marker-end="url(#a1)"/>
+
+        <!-- small intermediate files -->
+        <rect class="data" x="262" y="42" width="52" height="22" rx="11"/>
+        <rect class="data" x="262" y="82" width="52" height="22" rx="11"/>
+        <rect class="data" x="262" y="142" width="52" height="22" rx="11"/>
+        <text class="small" x="288" y="186" text-anchor="middle">many small files</text>
+        <path class="edge" d="M230,53 L262,53" marker-end="url(#a1)"/>
+        <path class="edge" d="M230,93 L262,93" marker-end="url(#a1)"/>
+        <path class="edge" d="M230,153 L262,153" marker-end="url(#a1)"/>
+
+        <!-- merge -->
+        <rect class="task" x="346" y="86" width="70" height="26"/><text x="381" y="104" text-anchor="middle">merge</text>
+        <path class="edge" d="M314,53 L346,95" marker-end="url(#a1)"/>
+        <path class="edge" d="M314,93 L346,99" marker-end="url(#a1)"/>
+        <path class="edge" d="M314,153 L346,104" marker-end="url(#a1)"/>
+        <rect class="data" x="438" y="86" width="74" height="26" rx="13"/><text x="475" y="104" text-anchor="middle" class="mono">chr1n</text>
+        <path class="edge" d="M416,99 L438,99" marker-end="url(#a1)"/>
+
+        <!-- sift branch -->
+        <rect class="data" x="150" y="236" width="110" height="26" rx="13"/><text x="205" y="254" text-anchor="middle" class="mono">SIFT input</text>
+        <rect class="task" x="346" y="236" width="70" height="26"/><text x="381" y="254" text-anchor="middle">sift</text>
+        <path class="edge" d="M260,249 L346,249" marker-end="url(#a1)"/>
+        <rect class="data" x="438" y="236" width="74" height="26" rx="13"/><text x="475" y="254" text-anchor="middle" class="mono">sifted</text>
+        <path class="edge" d="M416,249 L438,249" marker-end="url(#a1)"/>
+
+        <!-- populations -->
+        <rect class="data" x="438" y="160" width="74" height="26" rx="13"/><text x="475" y="178" text-anchor="middle" class="mono">pop files</text>
+
+        <!-- freq / mutat -->
+        <rect class="task" x="548" y="110" width="72" height="26"/><text x="584" y="128" text-anchor="middle">freq</text>
+        <rect class="task" x="548" y="190" width="72" height="26"/><text x="584" y="208" text-anchor="middle">mutat</text>
+        <text class="small" x="584" y="234" text-anchor="middle">per population</text>
+        <path class="edge" d="M512,99 L548,120" marker-end="url(#a1)"/>
+        <path class="edge" d="M512,99 L548,198" marker-end="url(#a1)"/>
+        <path class="edge" d="M512,173 L548,128" marker-end="url(#a1)"/>
+        <path class="edge" d="M512,173 L548,203" marker-end="url(#a1)"/>
+        <path class="edge" d="M512,249 L548,132" marker-end="url(#a1)"/>
+        <path class="edge" d="M512,249 L548,208" marker-end="url(#a1)"/>
+
+        <text class="small" x="130" y="290">fan-out (data parallel)</text>
+        <text class="small" x="300" y="290">fan-in (aggregator)</text>
+        <text class="small" x="470" y="290">fan-out again</text>
+      </svg>
+      </div>
+      <figcaption class="caption">
+        One chromosome of the 1000 Genomes workflow, redrawn from Figures 2a and 5 of the DataLife paper.
+        Tasks are boxes and files are pills.
+        Inside one chromosome the tasks depend on each other heavily.
+        Between chromosomes there are almost no dependencies.
+        That asymmetry is what the optimization exploits.
+      </figcaption>
+    </figure>
+
+    <h2 id="datalife">What DataLife measures</h2>
+    <p>
+      DataLife does not start from the task graph that a workflow system already knows.
+      It watches the I/O.
+      The monitor interposes on POSIX and C I/O calls through <code>LD_PRELOAD</code> (open, close, read, write, fseek and their variants) and shadows the state of every file handle, so it knows which bytes of which file each read or write touches.
+      For each task-file pair it keeps a histogram of block accesses, and the histogram has a fixed size, so the measurement cost is constant per data file instead of growing with the number of I/O operations as a trace would.
+    </p>
+    <p>
+      From those histograms DataLife builds what the paper calls a data flow lifecycle graph (DFL-G): tasks and files are vertices, a read is an edge from file to task, a write is an edge from task to file, and the edges carry properties such as volume, access rate, and reuse.
+      On top of the graph it extracts a "caterpillar tree": the critical path plus the tasks and files that hang off it.
+      For 1000 Genomes the paper builds the critical path from data branches (fan-out) and task joins (fan-in), and finds 10 caterpillar trees, one per chromosome.
+    </p>
+    <p>
+      The analysis then reads like a performance engineer's checklist.
+      The <code>chr1</code> and <code>columns</code> files are each read by many indiv tasks at the same time, so the shared copy is congested.
+      The many small indiv outputs are a classic small-file pattern, which a parallel file system handles badly.
+      And the 10 caterpillar trees barely talk to each other.
+      The remedy the paper proposes follows directly: keep each tree on one node, and keep its data on that node.
+    </p>
+
+    <h2 id="placement">Where the data lives, before and after</h2>
+    <p>
+      The paper's machine for this case study is a GPU cluster used in CPU-only mode.
+      From Table 2 of the paper, each node has 2&times; AMD EPYC CPUs and 384 GB of memory (plus NVIDIA RTX 2080 Ti GPUs, which this experiment does not use).
+      The storage options are NFS (the default), BeeGFS with caching as the shared parallel file system, and a node-local SSD and RAM-disk on every node.
+      Jobs are scheduled with SLURM.
+    </p>
+    <p>
+      The baseline puts everything on BeeGFS.
+      The optimized version restructures execution into four fork-join stages:
+    </p>
+    <ol>
+      <li>Stage in: copy the input files a chromosome needs from BeeGFS to node-local storage.</li>
+      <li>Run all indiv tasks of that chromosome on that node.</li>
+      <li>Run merge and sift concurrently on the same node.</li>
+      <li>Run freq and mutat on the same node.</li>
+    </ol>
+    <p>All intermediate files stay node-local.</p>
+
+    <figure class="figure">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 640 470" role="img" aria-labelledby="place-title place-desc">
+        <title id="place-title">Data placement before and after the optimization</title>
+        <desc id="place-desc">Top: in the baseline, tasks of one chromosome spread over many nodes, and every read and write of inputs and intermediate files goes over the network to the shared BeeGFS file system. Bottom: after the optimization, each chromosome runs on one node, inputs are copied once to a node-local RAM-disk or SSD, and all intermediate reads and writes stay inside the node.</desc>
+        <defs>
+          <marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="m-hot"/></marker>
+          <marker id="a3" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="m-cool"/></marker>
+        </defs>
+
+        <!-- BEFORE -->
+        <text class="title" x="10" y="22">Before: 15/bfs</text>
+        <text class="small" x="10" y="40">tasks spread over 15 nodes, all files on the shared file system</text>
+
+        <rect class="node" x="10" y="54" width="110" height="70" rx="6"/><text x="65" y="74" text-anchor="middle">node 1</text><text class="small" x="65" y="94" text-anchor="middle">indiv (chr1, chr2)</text>
+        <rect class="node" x="140" y="54" width="110" height="70" rx="6"/><text x="195" y="74" text-anchor="middle">node 2</text><text class="small" x="195" y="94" text-anchor="middle">indiv (chr2, chr3)</text>
+        <rect class="node" x="270" y="54" width="110" height="70" rx="6"/><text x="325" y="74" text-anchor="middle">node 3</text><text class="small" x="325" y="94" text-anchor="middle">merge, sift</text>
+        <text x="410" y="94" text-anchor="middle">...</text>
+        <rect class="node" x="440" y="54" width="110" height="70" rx="6"/><text x="495" y="74" text-anchor="middle">node 15</text><text class="small" x="495" y="94" text-anchor="middle">freq, mutat</text>
+
+        <rect class="fs" x="10" y="180" width="540" height="40" rx="6"/>
+        <text x="280" y="205" text-anchor="middle">BeeGFS (shared): inputs + every intermediate file</text>
+
+        <path class="hot" d="M50,124 L50,178" marker-end="url(#a2)"/><path class="hot" d="M80,180 L80,126" marker-end="url(#a2)"/>
+        <path class="hot" d="M180,124 L180,178" marker-end="url(#a2)"/><path class="hot" d="M210,180 L210,126" marker-end="url(#a2)"/>
+        <path class="hot" d="M310,124 L310,178" marker-end="url(#a2)"/><path class="hot" d="M340,180 L340,126" marker-end="url(#a2)"/>
+        <path class="hot" d="M480,124 L480,178" marker-end="url(#a2)"/><path class="hot" d="M510,180 L510,126" marker-end="url(#a2)"/>
+        <text class="small" x="566" y="150">every read</text>
+        <text class="small" x="566" y="165">and write is</text>
+        <text class="small" x="566" y="180">network I/O</text>
+
+        <!-- AFTER -->
+        <text class="title" x="10" y="262">After: 10/bfs+shm+staging</text>
+        <text class="small" x="10" y="280">one node per chromosome, intermediates in node-local RAM-disk (or SSD)</text>
+
+        <rect class="node" x="10" y="294" width="170" height="104" rx="6"/><text x="95" y="312" text-anchor="middle">node 1 = chr1</text>
+        <rect class="ram" x="22" y="322" width="146" height="64" rx="4"/>
+        <text class="small" x="95" y="340" text-anchor="middle">RAM-disk / SSD</text>
+        <text class="mono" x="95" y="360" text-anchor="middle">indiv &#8594; merge</text>
+        <text class="mono" x="95" y="377" text-anchor="middle">&#8594; freq, mutat</text>
+
+        <rect class="node" x="200" y="294" width="170" height="104" rx="6"/><text x="285" y="312" text-anchor="middle">node 2 = chr2</text>
+        <rect class="ram" x="212" y="322" width="146" height="64" rx="4"/>
+        <text class="small" x="285" y="340" text-anchor="middle">RAM-disk / SSD</text>
+        <text class="mono" x="285" y="360" text-anchor="middle">indiv &#8594; merge</text>
+        <text class="mono" x="285" y="377" text-anchor="middle">&#8594; freq, mutat</text>
+
+        <text x="400" y="350" text-anchor="middle">...</text>
+        <rect class="node" x="430" y="294" width="120" height="104" rx="6"/><text x="490" y="312" text-anchor="middle">node 10 = chr10</text>
+        <rect class="ram" x="442" y="322" width="96" height="64" rx="4"/>
+        <text class="small" x="490" y="358" text-anchor="middle">same</text>
+
+        <rect class="fs" x="10" y="420" width="540" height="40" rx="6"/>
+        <text x="280" y="445" text-anchor="middle">BeeGFS (shared): inputs only</text>
+
+        <path class="cool" d="M95,420 L95,400" marker-end="url(#a3)"/>
+        <path class="cool" d="M285,420 L285,400" marker-end="url(#a3)"/>
+        <path class="cool" d="M490,420 L490,400" marker-end="url(#a3)"/>
+        <text class="small" x="566" y="404">stage 1:</text>
+        <text class="small" x="566" y="419">copy inputs</text>
+        <text class="small" x="566" y="434">in once</text>
+      </svg>
+      </div>
+      <figcaption class="caption">
+        The same workflow with two data placements.
+        The node labels in the top panel are illustrative: the paper says only that the 300 indiv tasks are split into 15 sets, one per node, with all files on BeeGFS.
+        In the bottom panel the shared file system is touched once per node, at stage 1.
+      </figcaption>
+    </figure>
+
+    <p>
+      The paper isolates each change with six configurations, each run five times:
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>config</th><th>nodes</th><th>intermediate files</th><th>inputs</th></tr></thead>
+      <tbody>
+        <tr><td><code>15/bfs</code></td><td>15</td><td>BeeGFS</td><td>BeeGFS</td></tr>
+        <tr><td><code>10/bfs</code></td><td>10</td><td>BeeGFS</td><td>BeeGFS</td></tr>
+        <tr><td><code>10/bfs+shm</code></td><td>10</td><td>RAM-disk</td><td>BeeGFS</td></tr>
+        <tr><td><code>10/bfs+ssd</code></td><td>10</td><td>SSD</td><td>BeeGFS</td></tr>
+        <tr><td><code>10/bfs+shm+staging</code></td><td>10</td><td>RAM-disk</td><td>staged to RAM-disk</td></tr>
+        <tr><td><code>10/bfs+ssd+staging</code></td><td>10</td><td>SSD</td><td>staged to SSD</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      Its findings, in order: 10 nodes beat 15 nodes, local intermediates beat BeeGFS intermediates by up to 2.8&times;, staging the inputs locally gives up to 6.7&times;, and the best configuration is 15&times; faster than <code>15/bfs</code> end to end.
+    </p>
+    <p>
+      I like this experiment design.
+      Each row changes one thing, so each speedup can be attributed.
+      That also made it a good target for reproduction, because we could check each step of the trend, not only the final number.
+    </p>
+
+    <h2 id="reproduction">Our reproduction</h2>
+    <p>
+      The authors published an artifact with three parts: the I/O monitor, the scripts that turn the collected I/O statistics into the DFL graphs and caterpillar trees, and the performance scripts with SLURM batch files for the six configurations, which ask for 10 to 15 nodes.
+      A Docker image (<code>hrlee/dataflow:sc23</code>) packages the analysis side, and <code>scripts/run.sh</code> regenerates the paper's 1000 Genomes figures from I/O statistics that ship with the artifact.
+    </p>
+    <p>
+      Our cluster was not theirs.
+      It was a competition cluster built around AMD EPYC 9634 CPUs, running under the competition's power limit, and it had node-local RAM-disk and SSD storage that we used for staging.
+      <!-- CONFIRM: number of nodes used for the reproduction, memory per node, and which shared file system the team used as the baseline (NFS? BeeGFS? other?) and how it was set up. -->
+      That last part is the whole point of the paper's optimization, so it was the first thing to get right: the baseline must put inputs and intermediates on a shared file system that every node mounts, and the optimized runs must put them on storage that only the local node sees.
+    </p>
+    <p>
+      Within the 48 hours, the reproduction had two layers.
+    </p>
+    <ul>
+      <li>
+        <strong>The analysis.</strong>
+        The DFL graph and caterpillar trees are a function of the workflow's I/O behavior, not of the machine, and the paper's own artifact appendix says so: the DFL-DAG structure is the same for any execution of the same input.
+        Regenerating these figures checks that the tool and the reasoning behind the optimization are sound.
+        <!-- CONFIRM: did the team regenerate the DFL figures from the shipped statistics only, or also re-run the LD_PRELOAD monitor on the cluster and build new DFL graphs from fresh traces? -->
+      </li>
+      <li>
+        <strong>The performance experiment.</strong>
+        This is the part that depends on the hardware: run the workflow with the baseline placement and with the staged placements, on RAM-disk and on SSD, and compare stage times and total time.
+        <!-- CONFIRM: which of the six configurations the team ran, on how many nodes, and how many repetitions per configuration. -->
+      </li>
+    </ul>
+
+    <p>Here is how our result lines up with the original:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>original (SC23 paper)</th><th>our reproduction (SC24)</th></tr></thead>
+      <tbody>
+        <tr><td>CPUs</td><td class="wrap">2&times; AMD EPYC per node (CPU only)</td><td class="wrap">AMD EPYC 9634</td></tr>
+        <tr><td>shared file system</td><td class="wrap">BeeGFS with caching (NFS also available)</td><td class="wrap">see note <!-- CONFIRM: fill in the team's shared file system --></td></tr>
+        <tr><td>node-local storage</td><td class="wrap">RAM-disk and SSD</td><td class="wrap">RAM-disk and SSD</td></tr>
+        <tr><td>direction of each step</td><td class="wrap">local storage and staging each help</td><td class="wrap">same trends reproduced</td></tr>
+        <tr><td>headline speedup</td><td class="wrap">15&times; (best config vs. <code>15/bfs</code>)</td><td class="wrap">2.0&times; with RAM-disk and SSD staging <!-- CONFIRM: which baseline and which config the 2.0x compares --></td></tr>
+        <tr><td>quantitative gap</td><td class="wrap">-</td><td class="wrap">our numbers differ from the paper's by 50% to 62.5%</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      The trend reproduced: putting intermediate data on node-local storage and staging inputs in made the workflow faster on our cluster, matching the paper's qualitative trends.
+      The size did not.
+      Our report attributes the 50% to 62.5% gap mainly to differences in cluster architecture and system capabilities.
+      <!-- CONFIRM: the specific causes the report names (for example, shared file system speed, node count, CPU, memory, power cap), and whether the 50-62.5% range is per stage or per configuration. -->
+    </p>
+    <p>
+      We were not the only team that saw this.
+      The <a href="https://doi.org/10.1109/TPDS.2025.3627225">Tsinghua team's critique</a> of the same paper reports that DataLife's analysis and plots worked as described, but that they could not match the reported acceleration on their setup, with a maximum speedup discrepancy of 416%.
+      They ran experiments at different CPU frequencies to look for the cause, and they write that the original paper did not disclose enough about its setup to explain every difference.
+    </p>
+
+    <h2 id="why">Why the trend moved but the number did not</h2>
+    <p>
+      A speedup is a ratio of two times, and here both times depend on the cluster.
+      A first-order model makes this concrete.
+      Say a fraction <em>f</em> of the baseline's run time is I/O to the shared file system, and node-local storage is <em>k</em> times faster for that I/O.
+      If the optimization moves all of that I/O to local storage and changes nothing else, the speedup is
+    </p>
+    <p style="text-align:center"><code>S = 1 / ((1 - f) + f / k)</code></p>
+    <p>
+      This is Amdahl's law with I/O as the accelerated part.
+      It ignores the node-count change and the contention effects that the paper also exploits, so it is a lower bound on how much the hardware can matter, not a model of the paper's 15&times;.
+    </p>
+
+    <figure class="figure">
+      <div class="svg-scroll">
+      <svg viewBox="0 0 640 340" role="img" aria-labelledby="amd-title amd-desc">
+        <title id="amd-title">Speedup from local staging as a function of I/O fraction and storage speed ratio</title>
+        <desc id="amd-desc">Three curves of speedup versus the fraction of baseline time spent in shared file system I/O, for local storage 2, 5, and 20 times faster. The curves stay close to 1 until the I/O fraction is large, then separate sharply.</desc>
+        <line class="gridline" x1="70" y1="240" x2="570" y2="240"/>
+        <line class="gridline" x1="70" y1="190" x2="570" y2="190"/>
+        <line class="gridline" x1="70" y1="140" x2="570" y2="140"/>
+        <line class="gridline" x1="70" y1="90" x2="570" y2="90"/>
+        <line class="gridline" x1="70" y1="40" x2="570" y2="40"/>
+        <line class="axis" x1="70" y1="290" x2="570" y2="290"/>
+        <line class="axis" x1="70" y1="290" x2="70" y2="40"/>
+        <text class="small" x="62" y="294" text-anchor="end">1&times;</text>
+        <text class="small" x="62" y="244" text-anchor="end">2&times;</text>
+        <text class="small" x="62" y="194" text-anchor="end">4&times;</text>
+        <text class="small" x="62" y="144" text-anchor="end">8&times;</text>
+        <text class="small" x="62" y="94" text-anchor="end">16&times;</text>
+        <text class="small" x="62" y="44" text-anchor="end">32&times;</text>
+        <text class="small" x="70" y="308" text-anchor="middle">0</text>
+        <text class="small" x="195" y="308" text-anchor="middle">0.25</text>
+        <text class="small" x="320" y="308" text-anchor="middle">0.5</text>
+        <text class="small" x="445" y="308" text-anchor="middle">0.75</text>
+        <text class="small" x="570" y="308" text-anchor="middle">1</text>
+        <text x="320" y="330" text-anchor="middle">f = fraction of baseline time in shared file system I/O</text>
+        <text x="16" y="165" text-anchor="middle" transform="rotate(-90 16 165)">speedup S (log scale)</text>
+
+        <path class="k2" d="M70.0,290.0 L95.0,288.2 L120.0,286.3 L145.0,284.4 L170.0,282.4 L195.0,280.4 L220.0,278.3 L245.0,276.1 L270.0,273.9 L295.0,271.6 L320.0,269.2 L345.0,266.8 L370.0,264.3 L395.0,261.6 L420.0,258.9 L445.0,256.1 L470.0,253.2 L495.0,250.1 L520.0,246.9 L525.0,246.2 L530.0,245.6 L535.0,244.9 L540.0,244.2 L545.0,243.5 L550.0,242.8 L555.0,242.1 L560.0,241.4 L565.0,240.7 L570.0,240.0"/>
+        <path class="k5" d="M70.0,290.0 L95.0,287.1 L120.0,284.0 L145.0,280.8 L170.0,277.4 L195.0,273.9 L220.0,270.2 L245.0,266.3 L270.0,262.2 L295.0,257.8 L320.0,253.2 L345.0,248.2 L370.0,242.8 L395.0,237.1 L420.0,230.8 L445.0,223.9 L470.0,216.3 L495.0,207.8 L520.0,198.2 L525.0,196.1 L530.0,193.9 L535.0,191.7 L540.0,189.4 L545.0,187.1 L550.0,184.6 L555.0,182.1 L560.0,179.5 L565.0,176.7 L570.0,173.9"/>
+        <path class="k20" d="M70.0,290.0 L95.0,286.5 L120.0,282.8 L145.0,278.9 L170.0,274.8 L195.0,270.4 L220.0,265.8 L245.0,260.8 L270.0,255.5 L295.0,249.8 L320.0,243.5 L345.0,236.7 L370.0,229.1 L395.0,220.7 L420.0,211.1 L445.0,200.1 L470.0,187.1 L495.0,171.1 L520.0,150.7 L525.0,145.8 L530.0,140.6 L535.0,134.9 L540.0,128.8 L545.0,122.1 L550.0,114.7 L555.0,106.4 L560.0,97.1 L565.0,86.5 L570.0,73.9"/>
+        <text x="578" y="244" style="fill: var(--muted)">k = 2</text>
+        <text x="578" y="178" style="fill: var(--warm)">k = 5</text>
+        <text x="578" y="78" style="fill: var(--accent)">k = 20</text>
+      </svg>
+      </div>
+      <figcaption class="caption">
+        The first-order model, not measured data.
+        <em>k</em> is how much faster node-local storage is than the shared file system for this workflow's I/O pattern.
+        When most of the baseline time is I/O, a modest change in <em>k</em> or <em>f</em> moves the speedup by several times.
+        Both depend on the cluster, so the same optimization can honestly be 15&times; on one machine and 2&times; on another.
+      </figcaption>
+    </figure>
+
+    <p>
+      Every input to that formula is a property of the cluster, not of the workflow:
+    </p>
+    <ul>
+      <li>
+        <strong><em>k</em> depends on the shared file system.</strong>
+        The small-file, many-readers pattern from the DFL graph is exactly where a parallel file system pays for metadata operations and network round trips.
+        How much it pays depends on the file system, its caching (the paper's BeeGFS has caching enabled), the network, and how many other clients hit it at once.
+        RAM-disk is fast everywhere.
+        The shared side is what varies.
+      </li>
+      <li>
+        <strong><em>f</em> depends on the CPUs.</strong>
+        Faster cores shrink the compute part of each task, which raises <em>f</em> and so raises the speedup.
+        Slower or frequency-capped cores do the opposite.
+        A competition cluster runs under a power limit, which is one reason CPU frequency is a variable worth reporting, and it is the variable the Tsinghua team tested.
+      </li>
+      <li>
+        <strong>The node count interacts with the caterpillar trees.</strong>
+        The paper's placement is one chromosome per node on 10 nodes, for 10 chromosomes.
+        On a cluster with a different node count, the trees must be packed differently, which changes both the parallelism and the contention on local storage.
+      </li>
+    </ul>
+    <p>
+      None of this makes the original result wrong.
+      It means "15&times;" is a property of the pair (1000 Genomes, that cluster), and "2.0&times;" is a property of the pair (1000 Genomes, our cluster).
+      What transfers between clusters is the analysis: the DFL graph correctly pointed at the congested shared files and the separable chromosome trees, and acting on that made the workflow faster on hardware the authors never saw.
+    </p>
+    <p>
+      The original authors ran into the same wall in their own artifact evaluation.
+      Their appendix explains that the evaluation platform (Chameleon Cloud) supported neither SLURM nor parallel file systems, and had only two nodes with NVMe or SSD tiers out of 586, so the official artifact evaluation fell back to single-node runs and to reproducing the analysis rather than the multi-node speedup.
+      The multi-node speedup is the part that needs a real cluster with a real shared file system, and that is what a student cluster competition provides.
+    </p>
+
+    <h2 id="takeaways">What I would put in an artifact now</h2>
+    <p>
+      Leading this taught me to treat an I/O speedup as incomplete until it comes with the baseline it was measured against.
+      If I publish a data placement result today, the artifact includes:
+    </p>
+    <ul>
+      <li>Absolute stage times for the baseline, not only ratios, so a reader can compute <em>f</em>.</li>
+      <li>The shared file system type, version, caching settings, and how many clients ran during the measurement.</li>
+      <li>The node-local storage devices and the measured bandwidth of local storage against the shared file system, so a reader can estimate <em>k</em>.</li>
+      <li>CPU model, core frequency policy, and any power cap.</li>
+      <li>Node count, and how tasks were packed onto nodes.</li>
+    </ul>
+    <p>
+      With those, a reproduction team can predict before running whether they should expect 2&times; or 15&times;, and a mismatch becomes a finding instead of a mystery.
+      That is the standard I tried to hold our own report to.
+      The full critique is in <a href="https://doi.org/10.1109/TPDS.2025.3648438">IEEE TPDS</a>, and the original paper and its artifact are at <a href="https://doi.org/10.1145/3581784.3607104">ACM</a> and <a href="https://github.com/pnnl/datalife">github.com/pnnl/datalife</a>.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+</body>
+</html>

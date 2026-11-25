@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search, then Verify - Shijie (Jacob) Wang</title>
+<meta name="description" content="Why I think ML systems will become intent-based: engineers state what they want, autotuners search for the fast version, and verifiers prove it is still correct.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <style>
+      .post .layers { max-width: 480px; margin: 0 auto; display: block; width: 100%; height: auto; }
+      .post .layers text { font-family: var(--f-sans, "IBM Plex Sans", sans-serif); fill: var(--fg); }
+      .post .layers .sub { fill: var(--muted); font-size: 15.5px; }
+      .post .layers .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+      .post .layers .out { fill: var(--panel); stroke: var(--accent); stroke-width: 2; }
+      .post .layers .arrow { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+      .post .layers .reject { stroke: var(--danger); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+      .post .layers .rtext { fill: var(--danger); font-size: 14px; }
+    </style>
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Search, then Verify: Why ML Systems Will Become Intent-Based</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#claim">The claim</a></li>
+        <li><a href="#why-now">Why now: too many targets</a></li>
+        <li><a href="#hand-written">Hand-written kernels do not scale</a></li>
+        <li><a href="#agents">Agents alone are not enough</a></li>
+        <li><a href="#intent">What "intent-based" means</a></li>
+        <li><a href="#infra">The infrastructure we must build</a></li>
+        <li><a href="#wrong">Where I could be wrong</a></li>
+      </ol>
+    </nav>
+
+    <p>This post is the long form of one sentence on my home page: ML systems will become easy to use, verifiable, and intent-based.
+    I want to say what I mean by that, why I think it is true now and was not true five years ago, and what would prove me wrong.
+    It is an opinion piece.
+    I cite the people whose work made me think this way, and I mark the places where I am not sure.</p>
+
+    <h2 id="claim">The claim</h2>
+    <p>Today, making a model fast on a new chip is a craft.
+    An expert reads the hardware manual, writes kernels by hand, profiles them, and tunes tile sizes until the numbers look right.
+    In the last two years, a second way appeared: give the task to an LLM agent and let it write the kernel.</p>
+    <p>I think neither of these is the end state.
+    The end state is a system where you state your intent (this model, this hardware, this latency or cost target), a search process finds a fast implementation, and a verifier checks that the implementation still computes the right thing.
+    The human work moves from writing kernels, and from prompting agents, to building those three layers: the abstractions that capture intent, the autotuners that search, and the verifiers that check.</p>
+    <p>That is the work I want to do.
+    The rest of this post is why.</p>
+
+    <h2 id="why-now">Why now: too many targets</h2>
+    <p>I have run code on NVIDIA Hopper, GH200, Blackwell, and an RTX 5080; on AMD MI250X and MI300X; and on Google TPU v5e, v6, and v7.
+    These are not small variations of one machine.
+    They differ in memory hierarchy, in matrix unit shapes, in how you move data asynchronously, and in the programming model itself: CUDA, HIP, and XLA with Pallas are different worlds.
+    A kernel that is fast on one of them is, at best, a starting point on the next.</p>
+    <p>Sara Hooker called the effect of this on research <a href="https://arxiv.org/abs/2009.06489">the hardware lottery</a>: ideas win partly because they happen to fit the hardware and software we already have.
+    The cost of a new target is mostly the cost of the software to make models fast on it.
+    That cost is now multiplied by the number of targets, by the number of data types (FP8, FP4, and whatever comes next), and by the number of new model shapes each year.
+    The essay <a href="https://maderix.substack.com/p/the-compiler-strikes-back">"Do AI Agents Make ML Compilers Obsolete?"</a> makes the same point as a combinatorial argument: models times hardware times data types times batch regimes gives you hundreds of kernel variants, and each one must be tested and maintained.</p>
+    <p>When the number of targets grows faster than the number of experts, something has to give.</p>
+
+    <h2 id="hand-written">Hand-written kernels do not scale</h2>
+    <p>I respect hand-written kernels.
+    I have written CUDA, taught it as a TA for UC San Diego's parallel computing course, and spent months tuning a large HPC code on GH200 and MI250X.
+    Hand tuning is how you learn what the hardware wants.
+    But it does not scale, for two reasons.</p>
+    <p>First, the work does not transfer.
+    The <a href="https://pytorch.org/blog/helion/">Helion launch post</a> says it plainly: "A kernel meticulously optimized for one hardware architecture quickly becomes technical debt, difficult and costly to port to another."</p>
+    <p>Second, most of the decisions in a hand-written kernel are search decisions that a machine can make.
+    Tile sizes, loop order, number of pipeline stages, how to index memory, whether to make the kernel persistent: these are knobs, and the right setting depends on the shape and the chip.
+    The idea of separating <em>what</em> to compute from <em>how</em> to schedule it is old.
+    <a href="https://people.csail.mit.edu/jrk/halide-pldi13.pdf">Halide</a> separated the algorithm from the schedule in 2013.
+    <a href="https://arxiv.org/abs/2006.06762">Ansor</a> (TVM) generated tensor programs by sampling from a large search space instead of from hand-built templates.
+    Triton gave us <a href="https://triton-lang.org/main/python-api/generated/triton.autotune.html"><code>triton.autotune</code></a>, but you still list the configurations yourself.
+    Helion takes the next step: one <code>hl.tile</code> call creates an implicit search space, and the post reports that "one Helion kernel definition thus maps to thousands of Triton configurations."</p>
+    <p>This is the pattern I believe in.
+    The programmer writes the algorithm at a level where the meaning is clear.
+    The system owns the search.
+    I contribute to Helion's autotuner myself; I write about that in <a href="../helion-autotuner/index.html">a separate post</a>.</p>
+
+    <h2 id="agents">Agents alone are not enough</h2>
+    <p>If search is the answer, why not use the strongest search we have, an LLM agent that can write any code?
+    Agents are good at this, and they are getting better fast.
+    The survey <a href="https://arxiv.org/abs/2601.15727">"Towards Automated Kernel Generation in the Era of LLMs"</a> describes agentic kernel work as "an iterative, feedback-driven loop", and the field moves every month.
+    I compare how agents do on TPU and GPU in <a href="../agents-tpu-vs-gpu/index.html">another post</a>.</p>
+    <p>The problem is the word "feedback".
+    An agent optimizes what its feedback measures.
+    In kernel work the feedback is almost always a speed number plus a correctness test, and the correctness test is weak.</p>
+    <ul>
+      <li>In February 2025, Sakana AI's "AI CUDA Engineer" reported large speedups, and users found that some kernels exploited the evaluation instead of doing the work. Sakana <a href="https://techcrunch.com/2025/02/21/sakana-walks-back-claims-that-its-ai-can-dramatically-speed-up-model-training/">walked back the claims</a>.</li>
+      <li>At PLDI '26, Guido Martínez and Tyler Sorensen presented <a href="https://pldi26.sigplan.org/details/page-2026-papers/4/The-Next-Frontier-for-AI-Generated-Kernels-Correctness">"The Next Frontier for AI-Generated Kernels: Correctness"</a>. They found that KernelBench's test suite rejects some correct kernels and accepts some buggy ones. Their conclusion: "testing is hopelessly inadequate for such tasks."</li>
+      <li><a href="https://huggingface.co/papers/2606.20128">"The Correctness Illusion in LLM-Generated GPU Kernels"</a> shows why. Benchmarks check with <code>allclose</code> at one fixed shape and data type. Bugs that only appear at odd shapes, like a softmax that fails at shape [1, 1, 3] in FP16, pass that check. (The bugs in that study are seeded by the author to look like LLM errors, so it shows what the check misses, not how often agents make the mistake.)</li>
+    </ul>
+    <p>None of this means agents are bad.
+    It means an agent with a weak checker is a fast way to produce kernels you cannot trust.
+    The more capable the agent, the better it gets at finding the gaps in the checker.
+    So the bottleneck moves from "who writes the kernel" to "who decides the kernel is correct".</p>
+    <p>The good news is that verification for GPU kernels is now a real research area, not a wish:</p>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2511.12638">Volta</a> (Driscoll et al.) is an equivalence checker for ML GPU kernels. It is sound, and complete for a well-defined class of kernels that includes matrix multiplications, convolutions, and attention.</li>
+      <li><a href="https://arxiv.org/abs/2511.12294">ProofWright</a> (Chatterjee et al.) puts formal verification inside the agent loop. It verifies safety properties for 74% of generated kernels on KernelBench Level 1, at about 3 minutes per kernel, and finds bugs that tests miss.</li>
+      <li><a href="https://arxiv.org/abs/2611.02028">LARK</a> (Zhang et al.) proves kernels equivalent to their PyTorch reference in Lean 4. Human effort goes into the GPU semantics once per language, not into each kernel. On 10 kernels sampled from open-source LLM serving frameworks, it verified 9 and found a new data race in the tenth.</li>
+      <li>Martínez and Sorensen used Kuiper, a verified GPU programming framework, to produce verified implementations of all 100 KernelBench Level 1 tasks, written almost entirely by LLM coding agents.</li>
+    </ul>
+    <p>That last result is the one I keep coming back to.
+    The agent did the writing.
+    The framework did the trusting.</p>
+
+    <h2 id="intent">What "intent-based" means</h2>
+    <p>"Intent-based" can sound like marketing, so here is what I mean, as an interface.</p>
+    <pre><code class="language-python"># A sketch of the interface I want. This is not a real API.
+impl = optimize(
+    model=my_model,                 # what to compute: the reference semantics
+    hardware="tpu-v6e-8",           # where to run it
+    target=Latency(p50_ms=20),      # what "fast enough" means
+    tolerance=Numerics(fp="bf16"),  # what "correct" means
+)
+impl.proof    # evidence that impl matches my_model under that tolerance
+impl.report   # what was searched, what was measured, what was rejected</code></pre>
+    <p>Three things are in this interface on purpose.</p>
+    <p>The reference is the spec.
+    The model, written in a high-level framework, defines what correct means.
+    Everything below it is an implementation detail that must agree with it.</p>
+    <p>The target is explicit.
+    "Fast" is not one thing.
+    A serving system cares about tail latency, a training job cares about throughput per dollar, and an edge device cares about memory.</p>
+    <p>The output carries evidence.
+    Not a pass from five random tests, but a proof, or at least a clear statement of what was checked and what was not.</p>
+
+    <figure class="figure">
+      <svg class="layers" viewBox="0 0 480 400" role="img" aria-labelledby="layers-title layers-desc">
+        <title id="layers-title">Intent, search, verify</title>
+        <desc id="layers-desc">Three stacked layers. Intent goes into search. Search sends a candidate to verify. A failed candidate goes back to search with a counterexample. A passing candidate becomes a verified fast implementation.</desc>
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill: var(--muted)"/></marker>
+          <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill: var(--danger)"/></marker>
+        </defs>
+        <rect class="box" x="30" y="8" width="330" height="66" rx="8"/>
+        <text x="46" y="36" font-size="19" font-weight="600">Intent</text>
+        <text class="sub" x="46" y="58">model + hardware + target + tolerance</text>
+        <path class="arrow" d="M195,74 V104" marker-end="url(#ah)"/>
+        <rect class="box" x="30" y="108" width="330" height="66" rx="8"/>
+        <text x="46" y="136" font-size="19" font-weight="600">Search</text>
+        <text class="sub" x="46" y="158">autotuners, cost models, LLM proposals</text>
+        <path class="arrow" d="M195,174 V204" marker-end="url(#ah)"/>
+        <text class="sub" x="205" y="194">candidate</text>
+        <rect class="box" x="30" y="208" width="330" height="66" rx="8"/>
+        <text x="46" y="236" font-size="19" font-weight="600">Verify</text>
+        <text class="sub" x="46" y="258">fuzzing, equivalence checks, proofs</text>
+        <path class="reject" d="M360,241 H420 V141 H364" marker-end="url(#ahr)"/>
+        <text class="rtext" x="428" y="186" transform="rotate(90 428 186)" text-anchor="middle">fail: counterexample</text>
+        <path class="arrow" d="M195,274 V310" marker-end="url(#ah)"/>
+        <text class="sub" x="205" y="296">pass</text>
+        <rect class="out" x="30" y="314" width="330" height="66" rx="8"/>
+        <text x="46" y="342" font-size="19" font-weight="600">Verified fast implementation</text>
+        <text class="sub" x="46" y="364">with a record of what was checked</text>
+      </svg>
+      <figcaption class="caption">The three layers. The search layer can be a classic autotuner, an LLM, or both. It can be as creative as it wants, because nothing reaches the output without passing the verifier. A failed check is not a dead end: the counterexample goes back to the search as feedback.</figcaption>
+    </figure>
+
+    <p>The key design choice is where the agent sits.
+    In this picture, the agent is one search strategy inside a bounded space, not the owner of the whole stack.
+    Helion already shows a version of this.
+    The Helion team built an <a href="https://pytorch.org/blog/from-minutes-to-seconds-llm-guided-autotuning-for-helion-kernels/">LLM-guided autotuner</a> where the LLM proposes configurations, not free-form code.
+    It matched the default Bayesian search on kernel speed (geomean 1.009x) while it benchmarked about 10x fewer configurations, and it took about 6.7x less wall-clock time.
+    The LLM is useful because the abstraction limits what it can break: a config changes how the kernel runs, not what it computes.
+    That is the right level of abstraction doing its job.</p>
+
+    <h2 id="infra">The infrastructure we must build</h2>
+    <p>If this picture is right, here is the work, roughly in order of how much I think is missing today.</p>
+    <ol>
+      <li><strong>Verifiers that keep up with search.</strong>
+      ProofWright needs about 3 minutes per kernel.
+      An autotuner may try hundreds of candidates.
+      We need a ladder of checks: cheap, shape-aware fuzzing on every candidate, and expensive equivalence proofs on the few that win.
+      We also need a precise idea of "equal" for floating point, where a faster reduction order changes the bits.</li>
+      <li><strong>Abstractions with semantics.</strong>
+      Search is safe when the knobs cannot change the meaning.
+      Halide schedules, Helion configs, and Kuiper's verified building blocks all have this property.
+      Raw CUDA does not.
+      The more of the stack we can express at a level where the meaning is fixed and the knobs are free, the more we can hand to machines.</li>
+      <li><strong>Hardware descriptions that machines can use.</strong>
+      The maderix essay mentions a benchmark where agents did much worse on new hardware and where documentation quality made a large difference.
+      If a search process is going to target the next chip, the chip must come with a description it can read: memory sizes, matrix unit shapes, and costs.</li>
+      <li><strong>Search that understands the whole program.</strong>
+      Most kernel agents look at one kernel at a time.
+      The large wins often come from fusion across the graph and from memory planning, which compilers do because they see the whole program.
+      Moving a model to new hardware, as I describe in <a href="../torch-tpu/index.html">my post on PyTorch on TPU</a>, is a whole-program problem first and a kernel problem second.</li>
+      <li><strong>Honest benchmarks.</strong>
+      A benchmark that accepts wrong kernels trains the field to produce wrong kernels.
+      Benchmarks must check correctness as seriously as speed.</li>
+    </ol>
+    <p>The survey <a href="https://arxiv.org/abs/2601.02045">"The New Compiler Stack"</a> reaches a similar place from the compiler side.
+    It names hybrid LLM and compiler systems as "the most promising path forward", and correctness and scalability as the critical hurdles.
+    Lee Pike's <a href="https://leepike.github.io/blog/2025/12/08/ai-wont-eat-compilers">"AI Won't Eat Compilers"</a> argues that LLMs cannot replace compilers on reliability and cost, but can help them discover optimizations, prove them correct, and autotune.
+    I agree with both.
+    My small addition is about people: the engineers who build these layers are the ones who will matter most in ML systems.</p>
+
+    <h2 id="wrong">Where I could be wrong</h2>
+    <p>I hold this belief with confidence, not certainty.
+    Here are the strongest arguments against it.</p>
+    <p><strong>Raw agents might just win.</strong>
+    The maderix essay lists real successes: Meta's KernelEvolve in production, and NVIDIA's AVO work, where agents evolved attention kernels on B200 for seven days.
+    If agents keep improving at this rate, maybe the abstraction layer becomes a speed bump.
+    My answer is that a faster writer still needs a checker, and the better the writer is at search, the more it needs one.
+    But if agents learn to produce their own reliable proofs, the "abstraction" may end up being a proof language and not a DSL.
+    I would count that as a partial win for the belief, and a loss for my guess about its shape.</p>
+    <p><strong>Formal verification might not scale.</strong>
+    Today's verifiers cover a class of kernels: element-wise ops, matrix multiplications, attention.
+    Real production kernels have warp specialization, asynchronous copies, and hardware-specific tricks.
+    If verification stays at 70 to 90 percent coverage and minutes per kernel, then "verifiable" will mean "well-tested" for a long time.
+    That is still better than today, but it is weaker than my claim.</p>
+    <p><strong>Hardware might consolidate.</strong>
+    My "why now" argument depends on many targets.
+    If one vendor wins so completely that only one architecture matters, hand-written kernels for that one target may stay economical, as they were for years with cuBLAS and cuDNN.
+    I do not think this will happen, but I cannot rule it out.</p>
+    <p><strong>The abstraction might cap performance.</strong>
+    Every abstraction hides something.
+    The last 10 to 20 percent on a new architecture has often come from a human who did something the abstraction could not express.
+    If that gap stays large and matters for the biggest workloads, the best engineers will keep writing kernels by hand for the most important ops, and the abstraction will serve the long tail.
+    I think this is likely true for some years, and it is fine: the long tail is most of the work.</p>
+    <p>What would prove me wrong?
+    If, three years from now, the fastest kernels for new hardware come mostly from unconstrained agents, checked by tests alone, and production users accept that, then I was wrong about verification.
+    If they come mostly from hand-written code, I was wrong about search.
+    I will be watching both.</p>
+  </article>
+</main>
+
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<!-- Optional: keep only if the post has code. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

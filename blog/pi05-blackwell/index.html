@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi0.5 at batch size 1: CUDA graphs and fused Triton on Blackwell - Shijie (Jacob) Wang</title>
+<meta name="description" content="Where the time goes when a flow-matching robot policy serves one observation at a time, and how CUDA graphs and fused Triton kernels cut the denoising loop by 3.4x in vLLM-Omni.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post svg.diagram { width: 100%; height: auto; display: block; }
+.post svg.diagram text { font-family: var(--f-mono, "IBM Plex Mono", monospace); fill: var(--fg); }
+.post svg.diagram .muted { fill: var(--muted); }
+.post svg.diagram .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+.post svg.diagram .region { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.post svg.diagram .arrow { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.post svg.diagram .cpu { fill: var(--warm); }
+.post svg.diagram .gpu { fill: var(--accent); }
+.post svg.diagram .axis { stroke: var(--line); stroke-width: 1; }
+.post svg.diagram .pre { fill: var(--warm); opacity: 0.35; }
+.post svg.diagram .suf { fill: var(--accent); opacity: 0.55; }
+.post .bars { display: grid; gap: 10px; font-size: 14px; }
+.post .bars .row { display: grid; grid-template-columns: 9.5em 1fr; gap: 10px; align-items: center; }
+.post .bars .label { color: var(--muted); font-family: var(--f-mono, "IBM Plex Mono", monospace); font-size: 13px; }
+.post .bars .track { display: flex; align-items: center; min-width: 0; }
+.post .bars .seg { height: 20px; }
+.post .bars .seg.emb { background: var(--muted); opacity: 0.45; }
+.post .bars .seg.fwd { background: var(--warm); }
+.post .bars .seg.den { background: var(--accent); }
+.post .bars .total { margin-left: 8px; font-family: var(--f-mono, "IBM Plex Mono", monospace); font-size: 13px; white-space: nowrap; }
+.post .bars .gap { height: 4px; }
+.post .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--muted); margin-top: 12px; }
+.post .legend i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; }
+.post .legend i.emb { background: var(--muted); opacity: 0.45; }
+.post .legend i.fwd { background: var(--warm); }
+.post .legend i.den { background: var(--accent); }
+.post .legend i.cpu { background: var(--warm); }
+.post .legend i.gpu { background: var(--accent); }
+@media (max-width: 520px) {
+  .post .bars .row { grid-template-columns: 1fr; gap: 2px; }
+}
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Pi0.5 at batch size 1: CUDA graphs and fused Triton on Blackwell</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#model">What one request does</a></li>
+        <li><a href="#where">Where the time goes</a></li>
+        <li><a href="#buffers">Step 1: static buffers</a></li>
+        <li><a href="#graphs">Step 2: three CUDA graphs</a></li>
+        <li><a href="#triton">Step 3: fused Triton kernels in the action expert</a></li>
+        <li><a href="#numerics">The part that took longest: numerics</a></li>
+        <li><a href="#results">Results</a></li>
+        <li><a href="#next">What is left</a></li>
+      </ol>
+    </nav>
+
+    <p>
+A robot policy server answers one camera frame at a time.
+There is no batch to hide behind: the robot waits for the action chunk, and every millisecond of the request is a millisecond of stale observation.
+This post is about making <a href="https://arxiv.org/abs/2504.16054">Pi0.5</a>, the flow-matching vision-language-action (VLA) model from Physical Intelligence, faster at exactly that batch size of 1 in <a href="https://github.com/vllm-project/vllm-omni">vLLM-Omni</a>.
+The work is my pull request <a href="https://github.com/vllm-project/vllm-omni/pull/8202">vllm-omni#8202</a>.
+On an RTX 5080 (consumer Blackwell, sm_120) in bfloat16, it takes the ten-step denoising loop from 64.7 ms to 19.0 ms, and the client round trip from 166 ms to 118 ms at p50.
+    </p>
+    <p>
+The interesting part is not any single kernel.
+It is that one region of the model was limited by the CPU launching work, not by the GPU doing work, and the fix for that region (CUDA graphs plus fusion) does almost nothing for the regions next to it.
+I want to show how the per-region numbers make that visible, and what it cost to keep the optimized path numerically honest.
+    </p>
+
+    <h2 id="model">What one request does</h2>
+    <p>
+Pi0.5 builds on <a href="https://arxiv.org/abs/2410.24164">Pi0</a>.
+A PaliGemma vision-language model (a SigLIP image encoder and a Gemma 2B language model, about 3B parameters) reads the camera images and the prompt.
+A second, smaller transformer, the "action expert" (Gemma 300M), generates actions by flow matching: it starts from Gaussian noise and integrates a learned velocity field with forward Euler, 10 steps, into a chunk of 50 future actions.
+The Pi0.5 paper changes two things that matter for serving: the robot state enters as discretized text tokens instead of a separate projection, and the flow-matching timestep enters every expert layer through adaptive RMSNorm (AdaRMS).
+    </p>
+    <p>
+In the vLLM-Omni implementation, one request (<code>sample_actions</code>) has three parts:
+    </p>
+    <ol>
+      <li><strong>Prefix embedding.</strong> Encode up to 3 camera images (224 x 224) and tokenize the prompt, padded to 200 tokens.</li>
+      <li><strong>Prefix forward.</strong> Run the 18 Gemma 2B layers over the whole prefix once, and keep each layer's keys and values (K/V).</li>
+      <li><strong>Denoising loop.</strong> Run the 18-layer action expert 10 times over 50 action tokens. Each step attends to the cached prefix K/V plus its own 50 tokens, and returns a velocity for the Euler update.</li>
+    </ol>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 640 250" role="img" aria-labelledby="f1t">
+        <title id="f1t">The three regions of one Pi0.5 request: prefix embedding, prefix forward that fills the KV cache, and ten denoising steps that read it.</title>
+        <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--muted)"/></marker></defs>
+        <rect class="box" x="10" y="40" width="170" height="70" rx="6"/>
+        <text x="95" y="68" text-anchor="middle" font-size="14">1. prefix embed</text>
+        <text x="95" y="90" text-anchor="middle" font-size="12" class="muted">SigLIP + tokens</text>
+        <rect class="box" x="235" y="40" width="170" height="70" rx="6"/>
+        <text x="320" y="68" text-anchor="middle" font-size="14">2. prefix forward</text>
+        <text x="320" y="90" text-anchor="middle" font-size="12" class="muted">Gemma 2B, 18 layers</text>
+        <rect class="box" x="460" y="40" width="170" height="70" rx="6"/>
+        <text x="545" y="68" text-anchor="middle" font-size="14">3. denoise step</text>
+        <text x="545" y="90" text-anchor="middle" font-size="12" class="muted">expert, 50 tokens</text>
+        <path class="arrow" d="M180 75H231" marker-end="url(#ah)"/>
+        <path class="arrow" d="M405 75H456" marker-end="url(#ah)"/>
+        <path class="arrow" d="M600 110v22h-110v-18" marker-end="url(#ah)"/>
+        <text x="545" y="150" text-anchor="middle" font-size="12" class="muted">x 10 (Euler)</text>
+        <rect class="box" x="235" y="175" width="170" height="40" rx="6"/>
+        <text x="320" y="200" text-anchor="middle" font-size="13">KV cache</text>
+        <path class="arrow" d="M320 110V171" marker-end="url(#ah)"/>
+        <text x="300" y="148" text-anchor="end" font-size="12" class="muted">writes</text>
+        <path class="arrow" d="M405 195H520V158" marker-end="url(#ah)"/>
+        <text x="470" y="212" text-anchor="middle" font-size="12" class="muted">reads</text>
+        <text x="10" y="24" font-size="12" class="muted">one request = one 50 x 32 action chunk</text>
+        <text x="630" y="240" text-anchor="end" font-size="12" class="muted">each box = one captured CUDA graph</text>
+      </svg>
+      <figcaption class="caption">
+One request in three regions.
+The prefix runs once.
+The denoising step runs 10 times and reads the prefix K/V every time.
+After this PR, each box is one CUDA graph, and the step graph is replayed 10 times.
+      </figcaption>
+    </figure>
+
+    <p>
+The shapes are what make batch size 1 unusual.
+The prefix is about a thousand tokens (3 images at 256 tokens each, plus 200 text tokens), so its matrix multiplies are large enough to keep a GPU busy.
+The action expert only ever sees 50 rows.
+Its GEMMs are 50 x 1024 times 1024 x 4096 and similar (width 1024, MLP 4096, 8 query heads, 1 KV head, head dim 256, from the <a href="https://github.com/Physical-Intelligence/openpi/blob/main/src/openpi/models/gemma.py">openpi Gemma configs</a>).
+Those are small, and there are many of them: per layer, two AdaRMS norms, Q/K/V projections, RoPE, attention, an output projection with a gated residual, and a gated GELU MLP with another gated residual.
+Times 18 layers, times 10 steps.
+    </p>
+
+    <h2 id="where">Where the time goes</h2>
+    <p>
+Before changing anything, I timed each region with CUDA events, in both dtypes, on the eager path.
+These are the p50 numbers from the PR (1 camera, 10 steps, median of 20 runs):
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>dtype</th><th class="num">prefix embedding</th><th class="num">prefix forward</th><th class="num">10 denoising steps</th><th class="num">total</th></tr></thead>
+      <tbody>
+        <tr><td>float32, eager</td><td class="num">50.8 ms</td><td class="num">143.4 ms</td><td class="num">60.8 ms</td><td class="num">255.0 ms</td></tr>
+        <tr><td>bfloat16, eager</td><td class="num">50.7 ms</td><td class="num">46.1 ms</td><td class="num">64.7 ms</td><td class="num">161.5 ms</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+Read the two rows against each other.
+Going from float32 to bfloat16 halves the bytes of every weight and moves the GEMMs onto tensor cores.
+The prefix forward responds the way a compute-bound region should: 143.4 ms to 46.1 ms.
+The denoising loop does not respond at all.
+It gets slightly <em>slower</em>, 60.8 ms to 64.7 ms.
+    </p>
+    <p>
+When halving the GPU work does not change the time, the GPU is not what you are waiting for.
+A napkin bound makes the same point.
+One denoising step has to read the expert's weights at least once.
+The projection and MLP weights are about 311M parameters, so about 0.62 GB in bfloat16.
+At the RTX 5080's 960 GB/s<!-- CONFIRM: RTX 5080 memory bandwidth 960 GB/s (NVIDIA spec) --> that is roughly 0.65 ms per step.
+The eager step takes 6.5 ms, ten times the bound.
+The rest is the host: Python dispatching each op, PyTorch building each kernel launch, and the GPU sitting idle between short kernels.
+This is the classic small-batch decode problem, and it is why the denoising loop is the region worth attacking.
+    </p>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 640 210" role="img" aria-labelledby="f2t">
+        <title id="f2t">Schematic timeline. Eager: the CPU launches many small kernels one by one and the GPU idles between them. Graph replay: one launch, and fewer fused kernels run back to back.</title>
+        <text x="10" y="24" font-size="13">eager step</text>
+        <text x="10" y="54" font-size="12" class="muted">CPU</text>
+        <text x="10" y="82" font-size="12" class="muted">GPU</text>
+        <line class="axis" x1="100" y1="94" x2="630" y2="94"/>
+        <rect x="110" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="134" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="158" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="182" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="206" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="230" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="254" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="278" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="302" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="326" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="350" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="374" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="398" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="422" y="40" width="20" height="18" rx="2" class="cpu"/>
+        <rect x="130" y="68" width="12" height="18" rx="2" class="gpu"/>
+        <rect x="154" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="178" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="202" y="68" width="12" height="18" rx="2" class="gpu"/>
+        <rect x="226" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="250" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="274" y="68" width="12" height="18" rx="2" class="gpu"/>
+        <rect x="298" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="322" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="346" y="68" width="12" height="18" rx="2" class="gpu"/>
+        <rect x="370" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="394" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <rect x="418" y="68" width="12" height="18" rx="2" class="gpu"/>
+        <rect x="442" y="68" width="6" height="18" rx="2" class="gpu"/>
+        <text x="460" y="82" font-size="12" class="muted">... x 18 layers</text>
+        <text x="10" y="124" font-size="13">graph replay</text>
+        <text x="10" y="154" font-size="12" class="muted">CPU</text>
+        <text x="10" y="182" font-size="12" class="muted">GPU</text>
+        <line class="axis" x1="100" y1="194" x2="630" y2="194"/>
+        <rect x="110" y="140" width="24" height="18" rx="2" class="cpu"/>
+        <text x="142" y="154" font-size="12" class="muted">replay()</text>
+        <rect x="134" y="168" width="10" height="18" rx="2" class="gpu"/>
+        <rect x="145" y="168" width="14" height="18" rx="2" class="gpu"/>
+        <rect x="160" y="168" width="22" height="18" rx="2" class="gpu"/>
+        <rect x="183" y="168" width="10" height="18" rx="2" class="gpu"/>
+        <rect x="194" y="168" width="18" height="18" rx="2" class="gpu"/>
+        <rect x="213" y="168" width="26" height="18" rx="2" class="gpu"/>
+        <rect x="240" y="168" width="14" height="18" rx="2" class="gpu"/>
+        <text x="262" y="182" font-size="12" class="muted">... x 18 layers</text>
+      </svg>
+      <div class="legend"><span><i class="cpu"></i>CPU: Python + kernel launch</span><span><i class="gpu"></i>GPU: kernel running</span></div>
+      <figcaption class="caption">
+Schematic, not a trace.
+Eager: each op is a separate launch, and the GPU waits for the CPU between short kernels.
+Replay: one launch submits the whole captured step, and fusion leaves fewer, larger kernels that run back to back.
+      </figcaption>
+    </figure>
+
+    <p>
+The prefix embedding is a different story.
+It costs the same 50.7 ms in both dtypes.
+In this pipeline the vision tower stays in float32 even in the bfloat16 config (a reviewer noted this on the PR and took it as separate follow-up work), so it is out of scope here.
+I note it because it caps what the denoising work can do for the total.
+    </p>
+
+    <h2 id="buffers">Step 1: static buffers</h2>
+    <p>
+CUDA graphs record kernel launches with fixed pointers and replay them.
+So the first job is to make every address in the request fixed, and to remove anything that talks to the host in the middle.
+The eager baseline had two problems.
+    </p>
+    <p>
+First, every denoising step built a new K/V tensor per layer with <code>torch.cat([prefix_kv, suffix_kv])</code>.
+That is a fresh allocation and a full copy of the prefix K/V, 18 times per step, and a new address each time.
+I replaced it with one preallocated cache per model, laid out as <code>[prefix | suffix]</code> along the token axis.
+The prefix pass writes its slots once.
+Each denoising step overwrites the suffix slots in place and attends over one contiguous view.
+    </p>
+
+    <figure class="figure">
+      <svg class="diagram" viewBox="0 0 640 120" role="img" aria-labelledby="f3t">
+        <title id="f3t">KV cache layout per layer: prefix slots written once, suffix slots of 50 tokens overwritten by each denoising step.</title>
+        <text x="10" y="20" font-size="13">one layer of Pi05KVCache (token axis)</text>
+        <rect x="10" y="34" width="540" height="34" class="pre"/>
+        <rect x="550" y="34" width="80" height="34" class="suf"/>
+        <text x="280" y="56" text-anchor="middle" font-size="13">prefix K/V (images + text)</text>
+        <text x="590" y="56" text-anchor="middle" font-size="13">suffix</text>
+        <text x="280" y="90" text-anchor="middle" font-size="12" class="muted">written once by the prefix forward</text>
+        <text x="630" y="90" text-anchor="end" font-size="12" class="muted">50 tokens,</text>
+        <text x="630" y="106" text-anchor="end" font-size="12" class="muted">rewritten each step</text>
+      </svg>
+      <figcaption class="caption">
+The step attends over the whole row as one view.
+No concatenation, and the addresses never change, which is what replay needs.
+      </figcaption>
+    </figure>
+
+<pre><code class="language-python">def write_suffix(self, layer_idx, key, value):
+    """Write the suffix K/V behind the cached prefix; return the layer's full K/V."""
+    self.key[layer_idx, :, :, self.prefix_len:].copy_(key)
+    self.value[layer_idx, :, :, self.prefix_len:].copy_(value)
+    return self.key[layer_idx], self.value[layer_idx]</code></pre>
+
+    <p>
+Second, some small tensors were built from Python lists.
+For example, the suffix attention mask was <code>torch.tensor([1] + [0] * (H - 1), device=...)</code>.
+That is a pageable host-to-device copy on every step, which synchronizes the stream and makes graph capture fail.
+Building it on the device (<code>zeros</code>, then <code>fill_</code> one element) fixes both.
+    </p>
+    <p>
+The static cache is in the eager path too, so the eager numbers in this post already include it.
+That makes my optimized-vs-eager comparison slightly conservative against the original baseline from <a href="https://github.com/vllm-project/vllm-omni/pull/6950">#6950</a> (173.0 ms model-level in bfloat16, against 168.3 ms for this PR's eager path).
+    </p>
+
+    <h2 id="graphs">Step 2: three CUDA graphs</h2>
+    <p>
+With fixed buffers, <code>sample_actions</code> can be captured.
+I capture three graphs at startup, one per region in the first figure, into one shared memory pool and in replay order.
+They hand data to each other without copies: the embedding graph's output tensor is the prefix graph's static input, and the KV cache is written by the prefix graph and read by the step graph.
+    </p>
+    <p>
+Why three graphs and not one per request?
+The number of denoising steps is a per-request parameter.
+With the timestep as a graph input, one captured step graph serves any step count: the loop just replays it N times.
+A single whole-request graph would need one capture per step count.
+I measured the difference, and over the fused kernels a single graph would save less than 1 ms, so the flexibility is cheap.
+    </p>
+    <p>
+Every shape is fixed per server: batch 1, <code>max_cameras</code> image slots (a missing camera only flips its mask), 224 x 224 images, 200 text tokens, a 50-token suffix.
+So one capture per region is enough, and the number of cameras in a request does not change shapes.
+The flip side shows up in the results: latency is flat across 1, 2, and 3 cameras, because the prefix is always padded to 3 slots.
+    </p>
+    <p>
+Two safety rules.
+If a region's inputs do not match the captured shapes, dtypes, or devices, that region runs eagerly and logs a warning once.
+But if capture itself fails at startup, the server raises instead of quietly serving eagerly.
+A user who asked for the fast path should not get a silent slowdown.
+    </p>
+
+    <h2 id="triton">Step 3: fused Triton kernels in the action expert</h2>
+    <p>
+Graphs remove the launch cost, but each step still runs every small kernel that eager ran, and each one round-trips its output through global memory.
+The second half of the PR replaces the expert's layers with fused Triton kernels, ported and reworked from an earlier prototype (<a href="https://github.com/vllm-project/vllm-omni/pull/4419">#4419</a>).
+Per expert layer, the fused path is:
+    </p>
+    <ul>
+      <li>AdaRMS norm in one row-wise kernel (variance, normalize, <code>x * (1 + scale) + shift</code>).</li>
+      <li>Q/K/V projections and Gemma's half-split RoPE in one kernel, which writes K and V straight into their KV cache slots.</li>
+      <li>Attention as three kernels: scores, masked softmax in place, and P times V written in the layout <code>o_proj</code> reads.</li>
+      <li>Output projection fused with the gated residual add.</li>
+      <li>Gate and up projections fused with the tanh GELU and the multiply, then the down projection fused with its gated residual.</li>
+      <li>After the last layer, the final AdaRMS norm fused with the action output head.</li>
+    </ul>
+    <p>
+In bfloat16 the GEMMs themselves run in Triton, with their epilogues fused in.
+In float32 they stay on cuBLAS, and only the epilogues are fused.
+The reason is measured, not taste: Triton's IEEE float32 <code>tl.dot</code> ran about 3x slower than cuBLAS on these shapes.
+Tile sizes are fixed per (kernel, dtype) and were measured on the deployed 50-row shapes on the RTX 5080, which has 99 KB of shared memory per block.
+They are deliberately not autotuned, for a reason the next section explains.
+    </p>
+    <p>
+I also chose not to port several pieces of the prototype.
+Its Triton prefix MLP did not beat cuBLAS on the large prefix GEMMs.
+Its packed projections showed no stable gain, so the kernels read the existing <code>nn.Linear</code> weights in place instead of keeping a second packed copy.
+And its decoder QKV kernel applied interleaved RoPE to Gemma's half-split weights, so I rebuilt that kernel from the prototype's prefix-encoder kernel.
+    </p>
+
+    <h2 id="numerics">The part that took longest: numerics</h2>
+    <p>
+A faster policy that outputs different actions is not a faster policy.
+I held the optimized path to two kinds of checks: a parity test of the whole <code>sample_actions</code> against eager on the same inputs and noise, and a unit test of each fused kernel against the eager op it replaces.
+    </p>
+    <p>
+The kernels follow eager's operations in eager's order and dtypes.
+Where eager materializes a value in bfloat16, the kernel rounds there too, then continues in float32.
+Kernels launch with <code>enable_fp_fusion=False</code>, so the compiler cannot contract a multiply and add into an FMA that eager does not have (the one FMA that is in torch's tanh GELU is written out explicitly).
+What is left is reduction order: GEMM accumulation, the RMS variance, the softmax sums.
+So an elementwise kernel is bit-exact with eager, and a reduction kernel differs only by reduction-order rounding.
+That is also why the tiles are fixed: an autotuner could pick a different tile after a restart and change the reduction order, and so the outputs.
+    </p>
+    <p>
+My first version also fused the prefix's RMSNorm and attention.
+On my GPU, it passed.
+Then a reviewer, <a href="https://github.com/chenchaoxu7575">@chenchaoxu7575</a>, ran 30 varied inputs on an H100 and found one where the bfloat16 fused path reached a max absolute error of 0.1098 against the 0.05 tolerance (relative L2 was fine, 1.54%).
+Graph-only replay was bit-exact, so the drift came from the fused kernels.
+    </p>
+    <p>
+The cause is the structure of the model.
+Every denoising step reads the prefix K/V, so a tiny rounding difference in the prefix is fed into all 10 steps of the integration, and the steps amplify it.
+The fix was to stop fusing reductions in the prefix: it now fuses only RoPE and GELU, and leaves every reduction to the same torch op eager runs.
+The prefix output and K/V became bit-exact with eager in both dtypes.
+On the reviewer's failing input, my re-run gave relative L2 1.5e-3 and max abs 0.0074, and the reviewer's own re-check on H100 measured 0.0139, under the tolerance.
+It cost about 2.7% of model latency on the H100, a trade I would make again.
+    </p>
+    <p>
+Final parity, optimized against eager (CUDA graphs plus fused kernels):
+    </p>
+    <ul>
+      <li>float32: relative L2 at most 2.8e-7, max abs at most 9.5e-7.</li>
+      <li>bfloat16: relative L2 at most 0.22%, max abs at most 0.0068.</li>
+      <li>CUDA graph replay against the same fused kernels run eagerly: bit-exact in both dtypes.</li>
+    </ul>
+
+    <h2 id="results">Results</h2>
+    <p>
+Per region, model level, same setup as the table above:
+    </p>
+
+    <figure class="figure">
+      <div class="bars" role="img" aria-label="Per-region latency. float32 eager 255.0 ms, optimized 237.6 ms. bfloat16 eager 161.5 ms, optimized 114.1 ms. Only the denoising segment shrinks much.">
+        <div class="row"><span class="label">fp32 eager</span><span class="track"><span class="seg emb" style="width:19.54%"></span><span class="seg fwd" style="width:55.15%"></span><span class="seg den" style="width:23.38%"></span><span class="total">255.0</span></span></div>
+        <div class="row"><span class="label">fp32 optimized</span><span class="track"><span class="seg emb" style="width:19.46%"></span><span class="seg fwd" style="width:53.96%"></span><span class="seg den" style="width:17.92%"></span><span class="total">237.6</span></span></div>
+        <div class="gap"></div>
+        <div class="row"><span class="label">bf16 eager</span><span class="track"><span class="seg emb" style="width:19.50%"></span><span class="seg fwd" style="width:17.73%"></span><span class="seg den" style="width:24.88%"></span><span class="total">161.5</span></span></div>
+        <div class="row"><span class="label">bf16 optimized</span><span class="track"><span class="seg emb" style="width:19.46%"></span><span class="seg fwd" style="width:17.08%"></span><span class="seg den" style="width:7.31%"></span><span class="total">114.1</span></span></div>
+      </div>
+      <div class="legend"><span><i class="emb"></i>prefix embedding</span><span><i class="fwd"></i>prefix forward</span><span><i class="den"></i>10 denoising steps</span></div>
+      <figcaption class="caption">
+p50 ms per region on an RTX 5080, CUDA events, 1 camera, 10 steps.
+The denoising loop drops from 64.7 to 19.0 ms in bfloat16 (3.4x) and from 60.8 to 46.6 ms in float32.
+The prefix regions barely move: they were never launch-bound.
+      </figcaption>
+    </figure>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>dtype</th><th>path</th><th class="num">prefix emb.</th><th class="num">prefix fwd</th><th class="num">10 steps</th><th class="num">total</th></tr></thead>
+      <tbody>
+        <tr><td>float32</td><td>eager</td><td class="num">50.8</td><td class="num">143.4</td><td class="num">60.8</td><td class="num">255.0</td></tr>
+        <tr><td>float32</td><td>graphs + fused</td><td class="num">50.6</td><td class="num">140.3</td><td class="num">46.6</td><td class="num">237.6</td></tr>
+        <tr><td>bfloat16</td><td>eager</td><td class="num">50.7</td><td class="num">46.1</td><td class="num">64.7</td><td class="num">161.5</td></tr>
+        <tr><td>bfloat16</td><td>graphs + fused</td><td class="num">50.6</td><td class="num">44.4</td><td class="num">19.0</td><td class="num">114.1</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+Per step in bfloat16, that is 6.5 ms down to 1.9 ms, now within 3x of the 0.65 ms weight-read bound from earlier.
+Float32 gains less because its step time is dominated by float32 GEMMs that stay on cuBLAS.
+    </p>
+    <p>
+End to end, from a client over a real server (30 round trips after 3 warmup, batch 1, 10 steps):
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>dtype</th><th>path</th><th class="num">p50 ms, 1 / 2 / 3 cameras</th><th class="num">p95 ms, 1 / 2 / 3 cameras</th><th class="num">peak GiB</th></tr></thead>
+      <tbody>
+        <tr><td>float32</td><td>eager</td><td class="num">263.3 / 264.2 / 264.8</td><td class="num">272.5 / 272.2 / 267.3</td><td class="num">14.67</td></tr>
+        <tr><td>float32</td><td>graphs + fused</td><td class="num">240.5 / 241.9 / 242.4</td><td class="num">243.1 / 245.9 / 243.8</td><td class="num">14.95</td></tr>
+        <tr><td>bfloat16</td><td>eager</td><td class="num">166.4 / 166.7 / 167.7</td><td class="num">167.4 / 168.2 / 190.6</td><td class="num">8.71</td></tr>
+        <tr><td>bfloat16</td><td>graphs + fused</td><td class="num">118.0 / 118.1 / 118.2</td><td class="num">118.9 / 120.1 / 119.6</td><td class="num">9.07</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+That is about 29% lower p50 in bfloat16 and about 9% in float32, for 0.3 to 0.4 GiB more device memory.
+The p95 is also tighter, most likely because replay removes host-side jitter: the worst bfloat16 case drops from 190.6 ms to 119.6 ms.
+For a robot, a stable chunk latency is worth almost as much as a low one.
+    </p>
+    <p>
+The reviewer also benchmarked the PR on an H100 80GB in bfloat16: 306 ms eager to 65 ms optimized at the model level, 4.71x, and 316 ms to 72 ms for a real OpenPI client over loopback.
+That eager number is much slower than my desktop's, on a much faster GPU.
+I have not profiled that machine, but it is what a launch-bound loop predicts when the host CPU is slower: eager time follows the CPU, replay time follows the GPU.
+    </p>
+
+    <div class="note">
+A note on "Blackwell".
+All my numbers are from an RTX 5080, consumer Blackwell (sm_120).
+It does not have the datacenter Blackwell (sm_100) tensor memory and <code>tcgen05</code> instructions, and these Triton kernels do not depend on them.
+A contributor has since added a shared-memory stage cap so the same kernels run on AMD MI GPUs, which I merged into the PR.
+    </div>
+
+    <h2 id="next">What is left</h2>
+    <p>
+The PR is open and under review as of this writing.
+After the denoising loop, the profile is dominated by the prefix: the reviewer's Nsight trace on H100 put 78% of GPU kernel time in prefix embedding and prefix forward.
+The obvious next steps are there.
+The vision tower in bfloat16 is the reviewer's separate precision work.
+Another contributor measured three follow-ups on top of this PR: reusing the embedding of a missing camera instead of encoding a placeholder, precomputing the AdaRMS modulation for the default timestep schedule, and skipping the unused tail of the last prefix layer.
+    </p>
+    <p>
+The lesson I take from this work is about measurement more than kernels.
+The per-region, per-dtype table told me where the launch-bound region was before I wrote any Triton, and it also told me where fusion would not help.
+And the numerics bug was only found because someone ran inputs I had not thought of on hardware I did not have.
+A parity test with a fixed tolerance, checked on many inputs and more than one GPU, is part of the optimization, not a step after it.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

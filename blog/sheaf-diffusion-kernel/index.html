@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Profile, predict, measure: a fused sheaf diffusion kernel on Hopper - Shijie (Jacob) Wang</title>
+<meta name="description" content="Four CUDA kernels for a neural sheaf diffusion layer on H100, from 3.8x to 25x over the PyTorch reference, each one designed against the profile of the last.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post svg.chart { width: 100%; height: auto; max-width: 560px; }
+.post svg.chart text { font-family: var(--f-mono, "IBM Plex Mono", monospace); font-size: 13px; fill: var(--fg); }
+.post svg.chart text.muted { fill: var(--muted); }
+.post svg.chart .axis { stroke: var(--line); stroke-width: 1; }
+.post svg.chart .grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 4; }
+.post svg.chart .k2 { fill: var(--muted); }
+.post svg.chart .k3 { fill: var(--warm); }
+.post svg.chart .k4 { fill: var(--accent); }
+.post svg.chart .gate { stroke: var(--danger); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.post svg.chart .roof { stroke: var(--fg); stroke-width: 2; fill: none; }
+.post svg.chart .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+.post svg.chart .slot0 { fill: var(--accent); fill-opacity: 0.35; stroke: var(--accent); }
+.post svg.chart .slot1 { fill: var(--warm); fill-opacity: 0.35; stroke: var(--warm); }
+.post svg.chart .wait { fill: none; stroke: var(--muted); stroke-dasharray: 3 3; }
+.post svg.chart .arrow { stroke: var(--fg); stroke-width: 1.5; fill: none; }
+.post svg.chart .arrow.back { stroke: var(--muted); stroke-dasharray: 4 3; }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Profile, predict, measure: a fused sheaf diffusion kernel on Hopper</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#what">What the layer computes</a></li>
+        <li><a href="#rules">The gates</a></li>
+        <li><a href="#baseline">Profiling the reference</a></li>
+        <li><a href="#k1">Kernel 1: fuse, and predict the traffic</a></li>
+        <li><a href="#k2">Kernel 2: a bitwise-deterministic backward</a></li>
+        <li><a href="#k3">Kernel 3: fixes with measured expectations</a></li>
+        <li><a href="#k4">Kernel 4: warp specialization against the profile</a></li>
+        <li><a href="#roofline">Memory bound on paper, issue bound in practice</a></li>
+        <li><a href="#hopper">Hopper features I did not use</a></li>
+        <li><a href="#end">What I take from it</a></li>
+      </ol>
+    </nav>
+
+    <p>
+    In this post I walk through four CUDA kernels I wrote for one layer of a graph neural network, a neural sheaf diffusion layer, on an NVIDIA H100.
+    The first fused kernel ran the forward pass 3.8x faster than the PyTorch reference on the smaller benchmark graph.
+    The fourth ran it 25.0x faster on the larger one.
+    <!-- CONFIRM: the repo calls this "the submission" and "the task", with a fixed harness and gates. Was it a take-home, a course assignment, or a personal project? Add one sentence of context here. -->
+    </p>
+    <p>
+    The speedup is not the point I want to make.
+    The point is the method, which I used the same way four times: profile the previous kernel, design against the profile, write down a prediction, then measure and reconcile.
+    Each wrong prediction named the next bottleneck.
+    </p>
+    <p>
+    The code, the full report, and every profile I quote are public in <a href="https://github.com/shijiew555/sheaf_neural_diffusion_kernel">shijiew555/sheaf_neural_diffusion_kernel</a>.
+    Each number below comes from that report, and the report maps each number to an Nsight Systems or Nsight Compute file under <code>reps/</code>.
+    </p>
+
+    <figure class="figure">
+      <svg class="chart" viewBox="0 0 560 230" role="img" aria-labelledby="f1t">
+        <title id="f1t">Forward speedup over the reference. G1: kernel 2 3.8x, kernel 3 8.4x, kernel 4 19.1x. G2: kernel 2 4.2x, kernel 3 10.2x, kernel 4 25.0x. The speed gate is 3x.</title>
+        <line class="axis" x1="160" y1="20" x2="160" y2="200"/>
+        <text class="muted" x="10" y="38">G1 forward</text>
+        <rect class="k2" x="160" y="24" width="49.7" height="16"/><text x="215" y="37">3.8x</text>
+        <rect class="k3" x="160" y="44" width="109.8" height="16"/><text x="276" y="57">8.4x</text>
+        <rect class="k4" x="160" y="64" width="249.8" height="16"/><text x="416" y="77">19.1x</text>
+        <text class="muted" x="10" y="128">G2 forward</text>
+        <rect class="k2" x="160" y="114" width="54.9" height="16"/><text x="221" y="127">4.2x</text>
+        <rect class="k3" x="160" y="134" width="133.4" height="16"/><text x="300" y="147">10.2x</text>
+        <rect class="k4" x="160" y="154" width="327" height="16"/><text x="493" y="167">25.0x</text>
+        <line class="gate" x1="199.2" y1="16" x2="199.2" y2="180"/>
+        <text class="muted" x="199.2" y="196" text-anchor="middle">3x gate</text>
+        <rect class="k2" x="10" y="212" width="12" height="12"/><text x="28" y="223">kernel 1/2</text>
+        <rect class="k3" x="140" y="212" width="12" height="12"/><text x="158" y="223">kernel 3</text>
+        <rect class="k4" x="260" y="212" width="12" height="12"/><text x="278" y="223">kernel 4</text>
+      </svg>
+      <figcaption class="caption">Forward speedup over the PyTorch reference (d=4, f=32, T=8, fp32). Kernels 1 and 2 share the same forward kernel. Each step is a separate kernel built against the profile of the step before it.</figcaption>
+    </figure>
+
+    <h2 id="what">What the layer computes</h2>
+    <p>
+    <a href="https://arxiv.org/abs/2202.04579">Neural sheaf diffusion</a> (Bodnar et al., NeurIPS 2022) is a message-passing layer with one twist.
+    In an ordinary graph neural network, a node adds its neighbours' features into its own as they are.
+    In sheaf diffusion, each node holds a small block of vectors (here d=4 rows of f=32 features), and each edge carries a learned d x d map that translates a neighbour's block into the receiving node's frame before it is added.
+    </p>
+    <p>One step of the layer, as the <a href="https://github.com/shijiew555/sheaf_neural_diffusion_kernel/blob/main/reference.py">reference</a> writes it, does this for every node v:</p>
+    <ol>
+      <li><strong>Edge MLP.</strong> For every edge (v, u), a small linear layer and a tanh read both endpoint states and give 6 angles, theta.</li>
+      <li><strong>Orthogonal map.</strong> The angles fill a lower-triangular matrix, and a chain of Householder reflections turns it into an orthogonal 4x4 matrix Q for each edge direction.</li>
+      <li><strong>Diffusion operator.</strong> The transport map is B = Q<sub>v</sub><sup>T</sup> Q<sub>u</sub>, scaled by a degree normalization. The node sums B z<sub>u</sub> over its neighbours.</li>
+      <li><strong>Euler update.</strong> Z<sub>v</sub> &larr; Z<sub>v</sub> - alpha (c<sub>v</sub> Z<sub>v</sub> - sum of messages).</li>
+    </ol>
+    <p>
+    The layer runs T=8 of these steps, and it rebuilds every map from the current state at every step.
+    So the expensive part is per edge, and it happens 8 times.
+    The per-edge matrices are tiny: a 4x4 map applied to a 4x32 block.
+    That detail decides most of what follows.
+    </p>
+
+    <h2 id="rules">The gates</h2>
+    <p>
+    A fixed harness (<code>bench.py</code>) checks the kernel on power-law graphs.
+    G1 has 200,000 nodes, G2 has 1M nodes and 16.85M directed edges, and G3 has 4M nodes.
+    To pass, a kernel must:
+    </p>
+    <ul>
+      <li>match the reference in fp32 and fp64, and match all six gradients against fp64 autograd within 1e-8,</li>
+      <li>be at least 3x faster than the reference on the forward pass for G1 and G2, and 2x on forward plus backward for G1,</li>
+      <li>stay under a peak-memory cap per graph (1.0 GiB for the G1 forward, 6.0 GiB for the G2 forward plus backward),</li>
+      <li>give bitwise equal results when it runs twice on the same input, in both directions.</li>
+    </ul>
+    <p>
+    For scale, the reference needs 228 ms and 4.65 GiB for a G1 forward pass, and 569 ms and 42.6 GiB for G1 forward plus backward.
+    It cannot run the G2 backward on an 80 GB card at all.
+    </p>
+    <p>
+    The reference itself fails the last gate, because <code>index_add_</code> adds edge messages with atomics in whatever order the scheduler picks.
+    So from the start I ruled out atomics.
+    The edge list arrives sorted by source node, so each node owns a contiguous segment of edges.
+    One thread block walks that segment in order, and every output element has exactly one writer.
+    Every kernel below keeps this rule.
+    </p>
+    <p>
+    I wrote the kernels in CUDA C++, not Triton.
+    One edge is a few 4x4 matrices, far below the tiles Triton compiles well, and the changes that mattered most later (register caps, unrolling templated on d, different jobs for different warps) are controls Triton hides.
+    </p>
+
+    <h2 id="baseline">Profiling the reference</h2>
+    <p>Before writing any kernel, I wrapped each stage of the reference in an NVTX range and profiled it on G2 with Nsight Systems.</p>
+    <ul>
+      <li>Per-edge work is everything. The diffusion operator takes 47.8% of a step's GPU time, the Householder construction 34.3%, and the edge MLP 17.4%. The once-per-layer stages are under 1%.</li>
+      <li>The GPU is idle for only 2.5 ms of a 250 ms step. Launch overhead is not the problem.</li>
+    </ul>
+    <p>
+    So if fusion helps, it helps because of memory traffic, not launches.
+    The reference writes every per-edge intermediate to DRAM, about 117 GB per step on G2.
+    </p>
+
+    <h2 id="k1">Kernel 1: fuse, and predict the traffic</h2>
+    <p>
+    Kernel 1 fuses the four per-edge stages into one kernel per diffusion step, so no per-edge value ever reaches DRAM.
+    One thread block handles one node and walks its edges one at a time with 128 threads.
+    Warps 0 and 1 build Q for the two edge directions, one lane per Householder column, and all per-edge state lives in about 1.9 KB of shared memory.
+    </p>
+    <p>
+    One identity removes most of the edge MLP.
+    The MLP is tanh(W [z<sub>v</sub>; z<sub>u</sub>]), and it splits into tanh(W<sub>L</sub> z<sub>v</sub> + W<sub>R</sub> z<sub>u</sub>).
+    So one cuBLAS GEMM projects every node once per step, and per edge the kernel only adds two projections and takes a tanh.
+    </p>
+
+    <h3>The prediction</h3>
+    <p>
+    Before coding, I counted the DRAM traffic a fused step must move on G2, assuming the neighbour gather gets no cache reuse.
+    The state Z is 512 MB against a 50 MB L2, and the neighbour indices are close to random, so zero reuse seemed fair.
+    </p>
+    <ul>
+      <li>Gathering neighbour blocks: 16.85M edges x 512 B = 8.6 GB.</li>
+      <li>Reading and writing each node's own state: 1.5 GB.</li>
+      <li>Projections and indices: the rest, for 11.1 GB per step in total, against about 117 GB for the reference.</li>
+    </ul>
+    <p>
+    At the H100's 3.35 TB/s that is a 3.3 ms floor per step.
+    The step does about 2.5 flop per byte, far left of the H100 ridge point at 20 flop/B (66.9 FP32 TFLOP/s over 3.35 TB/s), so on paper the kernel is memory bound.
+    I wrote down one risk: a block that walks its edges one at a time might not keep enough loads in flight to reach bandwidth.
+    </p>
+
+    <h3>The measurement</h3>
+    <p>
+    Kernel 1 passed every gate: 455.6 ms for the G2 forward, 4.2x the reference, at 3.24 GiB peak memory against the reference's 36.8 GiB.
+    </p>
+    <p>
+    The traffic reconciled.
+    Nsight Compute measured 9.46 GB per step against my 11.1 GB, -14.8%.
+    The gap is the zero-reuse assumption: the L2 hit rate is 21.8%, because high-degree nodes show up in many edge lists.
+    Scaling the gather term by that hit rate reproduces the measured number.
+    </p>
+    <p>
+    The time did not reconcile.
+    A step took 56.3 ms, 17x the bandwidth floor, and the kernel read DRAM at 168 GB/s, 5% of peak.
+    The risk I flagged is what happened, and the counters say why:
+    </p>
+    <ul>
+      <li>Warps spent 48.1% of their sampled time waiting at block barriers. There are five <code>__syncthreads()</code> per edge, and in four of the five phases fewer than 16 of the 128 threads have work.</li>
+      <li>The kernel used 64 registers per thread, which capped residency at 8 of 16 blocks per SM. Too few other warps existed to hide the waiting.</li>
+    </ul>
+    <p>That profile became the work list for the forward. The backward came first.</p>
+
+    <h2 id="k2">Kernel 2: a bitwise-deterministic backward</h2>
+    <p>
+    Kernel 2 wraps the layer in a <code>torch.autograd.Function</code>.
+    Its forward is kernel 1, unchanged.
+    Its backward is one fused kernel per step, with the same block-per-node walk.
+    </p>
+    <p>
+    The key is a symmetry: the map on an edge is the transpose of the map on its reverse edge.
+    Because of that, the gradient through the diffusion operator is itself a message pass over the same sorted edge segments, and each per-edge gradient depends only on the edge's two endpoints.
+    So each block recomputes its own per-edge values and adds them in fixed order.
+    No block writes into another block's output, which keeps the backward deterministic without atomics.
+    The Householder chain is differentiated on chip with nothing stored, because a reflection is its own inverse: applying it again recovers the previous partial product.
+    </p>
+    <p>
+    I first wrote the backward in plain PyTorch and checked all six gradients against autograd, and only then fused it.
+    For memory, I checkpoint every second step state (2.0 GiB on G2, against 3.5 GiB for all seven) and recompute the others.
+    </p>
+
+    <h3>Three rounds against the profile</h3>
+    <p>
+    I predicted about 19.8 GB of traffic per step on G2, twice the forward, since each edge visit streams both the neighbour's state and its gradient.
+    After memory fixes, the first working version ran G1 forward plus backward in 546 ms, 1.0x the reference against the 2x gate.
+    Three profiling rounds fixed the speed.
+    </p>
+    <ol>
+      <li><strong>Registers.</strong> Nsight Compute showed 167 registers per thread, so only 3 blocks fit per SM: 18.6% occupancy, DRAM at 0.7% of peak. Forcing 32 registers with <code>__launch_bounds__(256, 8)</code> raised occupancy to 93.6% and cut the time to 327 ms.</li>
+      <li><strong>Barriers.</strong> The new top stall was the block barrier, so I cut barriers from 5 to 3 per edge with double-buffered prefetching. The time did not move. At high occupancy, a warp waiting at a barrier no longer wastes hardware, because other resident warps fill the issue slots. This lesson decides a later choice.</li>
+      <li><strong>Instructions.</strong> Rereading the same profile with that lesson, the real limit was instruction count: about 7,000 warp instructions per edge, mostly loop overhead and integer division on runtime values of d and f. I templated the kernel on d (a switch dispatches d = 2..12), so every inner loop unrolls and the index math folds into constants. The backward step went from about 28 to about 9 ms, and G1 forward plus backward to 160 ms, 3.6x. That passed the gate.</li>
+    </ol>
+    <p>
+    Traffic measured 24.25 GB per step against the 19.8 GB estimate.
+    The excess is register spilling (442M spill instructions, about 5 GB), the price of the 32-register cap; net of spills it is 19.25 GB, -2.8%.
+    The spill-free settings (42 and 64 registers) measured slower, because they gave up occupancy.
+    </p>
+
+    <h2 id="k3">Kernel 3: fixes with measured expectations</h2>
+    <p>
+    Back to the forward.
+    Per directed edge it issued 1,700 warp instructions.
+    The floating-point work an edge needs is 1,520 thread-level operations, which fully packed warps would issue as 48 warp instructions.
+    So about 97% of the instruction stream was overhead.
+    Branches alone were 231 per edge, because every loop bound was a runtime value.
+    </p>
+    <p>
+    Both problems were ones I had already fixed on the backward, so I had measured expectations instead of hopes:
+    </p>
+    <ul>
+      <li><strong>Template on d and remove the divisions</strong>, worth 3.1x on the backward. A warp maps to a matrix row and a lane to a feature column, which removes both integer divisions in the inner loop.</li>
+      <li><strong>Cap registers at 32</strong>, worth 1.67x on the backward, doubling residency to 16 blocks per SM.</li>
+    </ul>
+    <p>
+    The two precedents overlap, so I predicted 2.5 to 3x combined, and no change in DRAM traffic.
+    Neither change alters the order of any floating-point sum, so I required kernel 3's output to be bitwise equal to kernel 2's.
+    That turns correctness into a <code>torch.equal</code> check.
+    </p>
+    <p>
+    A third change was possible: give each warp its own edge and drop block barriers entirely.
+    I wrote a rule for it in advance.
+    Build it only if, after the register cap, barrier stalls stay above 30% of samples while issue utilization stays under 60%, that is, only if barriers still waste hardware.
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>build</th><th class="num">G2 fwd</th><th class="num">warp inst / edge</th><th class="num">occupancy</th><th class="num">DRAM / step</th></tr></thead>
+      <tbody>
+        <tr><td>kernel 2 forward</td><td class="num">455.9 ms</td><td class="num">1,700</td><td class="num">49.2%</td><td class="num">9.46 GB</td></tr>
+        <tr><td>+ templating</td><td class="num">278.1 ms</td><td class="num">867</td><td class="num">49.1%</td><td class="num">9.46 GB</td></tr>
+        <tr><td>+ register cap</td><td class="num">187.8 ms</td><td class="num">971</td><td class="num">96.3%</td><td class="num">9.89 GB</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+    Templating gave 1.64x and left DRAM traffic unchanged to the byte.
+    The register cap gave another 1.48x.
+    I also tried 42 registers and measured it slower (216.9 ms on G2).
+    The cap brought back some spilling (113M spill instructions), which is why the instruction count rises from 867 to 971 and traffic rises to 9.89 GB.
+    </p>
+    <p>
+    Combined, 2.43x, at the bottom of the predicted range, and 22.8 ms per step on G2.
+    The decision rule said no to the warp-per-edge rewrite.
+    Barrier samples stayed high at 45.1%, but issue utilization reached 71.3%.
+    The remaining barrier time belongs to warps that have other warps ready behind them, which is exactly the case where backward round 2 showed that removing barriers changes nothing.
+    So I did not build it.
+    </p>
+
+    <h2 id="k4">Kernel 4: warp specialization against the profile</h2>
+    <p>
+    I recaptured kernel 3 with <code>--set full</code> and <code>-lineinfo</code> so that every counter maps to a source line.
+    The Details page gives the diagnosis: compute (SM) throughput 71.1% against memory 35.2%, achieved occupancy 96.2%, FP32 at 3% of peak, and the busiest pipeline is ALU (integer math) at 41.2%.
+    Occupancy is used up, and the busiest unit does index math, not the actual math.
+    The only lever left is to issue fewer instructions per edge.
+    </p>
+
+    <figure class="figure">
+      <svg class="chart" viewBox="0 0 560 175" role="img" aria-labelledby="f2t">
+        <title id="f2t">Warp instructions per edge: kernel 1/2 forward 1,700; kernel 3 templated 867; kernel 3 with register cap 971; kernel 4 401; arithmetic minimum 48.</title>
+        <line class="axis" x1="160" y1="10" x2="160" y2="160"/>
+        <text class="muted" x="10" y="27">kernel 1/2 fwd</text>
+        <rect class="k2" x="160" y="14" width="340" height="18"/><text x="552" y="27" class="muted" text-anchor="end">1,700</text>
+        <text class="muted" x="10" y="57">k3, templated</text>
+        <rect class="k3" x="160" y="44" width="173.4" height="18"/><text x="339" y="57">867</text>
+        <text class="muted" x="10" y="87">k3, + reg cap</text>
+        <rect class="k3" x="160" y="74" width="194.2" height="18"/><text x="360" y="87">971</text>
+        <text class="muted" x="10" y="117">kernel 4</text>
+        <rect class="k4" x="160" y="104" width="80.2" height="18"/><text x="246" y="117">401</text>
+        <text class="muted" x="10" y="147">FP minimum</text>
+        <rect class="k4" x="160" y="134" width="9.6" height="18" fill-opacity="0.5"/><text x="176" y="147">48</text>
+      </svg>
+      <figcaption class="caption">Warp instructions issued per directed edge in the G2 forward step. The floating-point work alone would need 48. None of the forward speedups came from moving fewer bytes: DRAM traffic per step stayed between 9.46 and 9.89 GB. Templating and kernel 4 shrank this bar; the register cap in between raised it a little (spills) but doubled occupancy.</figcaption>
+    </figure>
+
+    <p>The Details page also lists the profiler's own findings, each with a cause I could trace in the kernel 3 source.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>ncu finding (est. speedup)</th><th>measured value</th><th>cause in kernel 3</th></tr></thead>
+      <tbody>
+        <tr><td>barrier stalls (41.8%)</td><td>8.7 of 20.7 cycles between issues</td><td>five stages per edge, each ends in <code>__syncthreads</code></td></tr>
+        <tr><td>thread divergence (26.4%)</td><td>21.2 of 32 threads active</td><td>theta, Q, B stages use 6, 8, 16 of 128 threads</td></tr>
+        <tr><td>uncoalesced loads (8.2%)</td><td>24.5 of 32 bytes per sector used</td><td>each thread computes its own gather address</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+    The estimates overlap, so I read them as a ranking, not a sum.
+    The first two share one root cause: the per-edge work is cut into stages too small to fill a block.
+    Note that barrier stalls are still at the top, even though I argued above that removing barriers alone does not help.
+    Both are true: the barriers do not waste issue slots, but the stages between them issue instructions on idle lanes, and that is what costs.
+    </p>
+
+    <h3>The design</h3>
+    <p>
+    Kernel 4 keeps kernel 3's node-major walk, the fixed edge order, and the one-writer rule, so its output should stay bitwise equal to kernel 3.
+    It changes who does the work inside the block.
+    </p>
+    <ul>
+      <li><strong>Batch the small stages.</strong> Instead of five stages per edge, the block builds theta, Q and B for 16 edges at once, with 8 threads per edge. All 128 consumer threads have work, and two consumer barriers per batch replace five block barriers per edge. This targets both the divergence and the barrier findings.</li>
+      <li><strong>Move the gather to a producer warp with TMA.</strong> A fifth warp copies each edge's neighbour block into shared memory with one <code>cp.async.bulk</code> per edge. The consumers compute no gather addresses, which targets the ALU pipeline.</li>
+      <li><strong>Accumulate in registers.</strong> Lane j of consumer warp w holds output element (w, j) in a register for the whole segment and writes it once at the end.</li>
+    </ul>
+    <p>
+    Because consumers work in 16-edge batches, the natural prefetch unit is the batch.
+    The ring has two slots of one batch each.
+    Each slot has a "full" mbarrier, which the TMA completes when the bytes land, and an "empty" mbarrier, which the consumers arrive on when the slot can be overwritten.
+    </p>
+
+    <figure class="figure">
+      <svg class="chart" viewBox="0 0 560 270" role="img" aria-labelledby="f3t">
+        <title id="f3t">Kernel 4 block layout and timeline. A producer warp fills a two-slot shared-memory ring with TMA copies; four consumer warps process one slot while the producer fills the other. The producer waits on the empty barrier before it reuses a slot.</title>
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" style="fill: var(--fg)"/>
+          </marker>
+        </defs>
+        <rect class="box" x="8" y="30" width="140" height="74" rx="6"/>
+        <text x="78" y="52" text-anchor="middle">producer</text>
+        <text class="muted" x="78" y="70" text-anchor="middle">warp 4</text>
+        <text class="muted" x="78" y="88" text-anchor="middle">1 TMA per edge</text>
+        <rect class="slot0" x="215" y="22" width="130" height="38" rx="4"/>
+        <text x="280" y="46" text-anchor="middle">slot 0: 16 edges</text>
+        <rect class="slot1" x="215" y="72" width="130" height="38" rx="4"/>
+        <text x="280" y="96" text-anchor="middle">slot 1: 16 edges</text>
+        <rect class="box" x="412" y="30" width="140" height="74" rx="6"/>
+        <text x="482" y="52" text-anchor="middle">consumers</text>
+        <text class="muted" x="482" y="70" text-anchor="middle">warps 0-3</text>
+        <text class="muted" x="482" y="88" text-anchor="middle">8 threads / edge</text>
+        <path class="arrow" d="M148,58 L212,42" marker-end="url(#ah)"/>
+        <path class="arrow" d="M148,76 L212,90" marker-end="url(#ah)"/>
+        <path class="arrow" d="M345,42 L409,58" marker-end="url(#ah)"/>
+        <path class="arrow" d="M345,90 L409,76" marker-end="url(#ah)"/>
+        <text class="muted" x="378" y="70" text-anchor="middle">full</text>
+        <text class="muted" x="180" y="70" text-anchor="middle">TMA</text>
+        <path class="arrow back" d="M482,104 L482,128 L78,128 L78,107" marker-end="url(#ah)"/>
+        <text class="muted" x="280" y="124" text-anchor="middle">empty: slot free to overwrite</text>
+
+        <text class="muted" x="8" y="178">producer</text>
+        <rect class="slot0" x="96" y="164" width="56" height="20"/><text x="124" y="178" text-anchor="middle">b0</text>
+        <rect class="slot1" x="152" y="164" width="56" height="20"/><text x="180" y="178" text-anchor="middle">b1</text>
+        <rect class="wait" x="208" y="164" width="40" height="20"/>
+        <rect class="slot0" x="248" y="164" width="56" height="20"/><text x="276" y="178" text-anchor="middle">b2</text>
+        <rect class="wait" x="304" y="164" width="34" height="20"/>
+        <rect class="slot1" x="338" y="164" width="56" height="20"/><text x="366" y="178" text-anchor="middle">b3</text>
+        <rect class="wait" x="394" y="164" width="34" height="20"/>
+        <rect class="slot0" x="428" y="164" width="56" height="20"/><text x="456" y="178" text-anchor="middle">b4</text>
+        <text class="muted" x="8" y="218">consumers</text>
+        <rect class="slot0" x="152" y="204" width="90" height="20"/><text x="197" y="218" text-anchor="middle">b0</text>
+        <rect class="slot1" x="242" y="204" width="90" height="20"/><text x="287" y="218" text-anchor="middle">b1</text>
+        <rect class="slot0" x="332" y="204" width="90" height="20"/><text x="377" y="218" text-anchor="middle">b2</text>
+        <rect class="slot1" x="422" y="204" width="90" height="20"/><text x="467" y="218" text-anchor="middle">b3</text>
+        <line class="axis" x1="96" y1="236" x2="552" y2="236"/>
+        <text class="muted" x="552" y="254" text-anchor="end">time &rarr;</text>
+        <rect class="wait" x="96" y="246" width="20" height="12"/><text class="muted" x="122" y="257">wait on empty</text>
+      </svg>
+      <figcaption class="caption">Top: one kernel 4 block, 160 threads. Bottom: an idealized timeline. The producer stages batch b+1 while the consumers compute batch b, and it waits on a slot's "empty" barrier before it reuses that slot. The color shows which slot a batch uses.</figcaption>
+    </figure>
+
+    <p>The producer loop is short. This is a trimmed copy of it from <code>mykernel_4_warp_specialized_forward.cuh</code>:</p>
+<pre><code class="language-cpp">if (warp == NW) {  // the fifth warp is the producer
+    for (int b = 0; b &lt; nbatch; ++b) {
+        const int sl = b &amp; 1;
+        if (b &gt;= 2) mbar_wait(&amp;empty[sl], ((b &gt;&gt; 1) - 1) &amp; 1);
+        // ... eb, nE: first edge and size of this batch
+        if (lane == 0)
+            mbar_expect_tx(&amp;full[sl], (uint32_t)(nE * df * sizeof(T)));
+        __syncwarp();
+        if (lane &lt; nE) {
+            const int u = col[eb + lane];
+            tma_load(zus + lane * df, Zin + (int64_t)u * df,
+                     (uint32_t)(df * sizeof(T)), &amp;full[sl]);
+            sus[sl * BATCH + lane] = s[u];
+        }
+        // ... plain loads of the neighbour projections PR_u
+        mbar_arrive(&amp;full[sl]);
+    }
+    return;  // consumers own every output element
+}</code></pre>
+    <p>
+    One detail I like: after the first <code>__syncthreads</code>, the producer never joins a block-wide barrier again.
+    The consumers sync on a named barrier (<code>bar.sync 1, 128</code>) that covers their 128 threads only.
+    If the producer joined a block-wide barrier, it would wait for the consumers and the ring would serialize.
+    </p>
+    <p>
+    Shapes the register tile or the 16-byte TMA alignment does not cover (d outside 2..16, f above 128, or a d x f block that is not a multiple of 16 bytes) fall back to kernel 3 in the Python wrapper.
+    </p>
+
+    <h3>The prediction</h3>
+    <p>
+    Traffic should not change, since kernel 4 loads and stores what kernel 3 does, minus whatever spill traffic disappears when the accumulator moves to registers.
+    For the instruction count, I mapped each saving to one opcode class in the kernel 3 histogram:
+    </p>
+    <ul>
+      <li>about 180 per edge issued to idle lanes, recovered by batching,</li>
+      <li>about 113 of <code>BAR</code>, <code>BSSY</code> and <code>BSYNC</code>, removed with the per-edge barriers,</li>
+      <li>most of about 120 loads plus address math, removed by the TMA gather,</li>
+      <li>about 50 shared-memory round trips, removed by register accumulation.</li>
+    </ul>
+    <p>
+    That puts the target at 300 to 400 instructions per edge against 971: 2.5 to 3x, about 8 ms per step, 70 to 80 ms for the G2 forward.
+    At 8 ms per step the kernel would move 9.9 GB at 1.2 TB/s, 37% of peak.
+    So I also predicted that this would be the last instruction-bound step: the next one would meet the memory system.
+    </p>
+
+    <h3>The measurement</h3>
+    <p>
+    The first working ring passed the bitwise gate: kernel 4 is <code>torch.equal</code> to kernel 3 on G0 (all shape and dtype cases), G1 in fp32 and fp64, and G2.
+    It runs the forward in 12.0 ms on G1, 76.9 ms on G2 and 409 ms on G3, 2.27x, 2.44x and 2.69x over kernel 3, at unchanged peak memory.
+    Every prediction reconciled within 15%.
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>G2</th><th class="num">predicted</th><th class="num">measured</th><th class="num">gap</th></tr></thead>
+      <tbody>
+        <tr><td>DRAM per step</td><td class="num">9.89 GB minus spills</td><td class="num">9.57 GB</td><td class="num">-3.3%</td></tr>
+        <tr><td>warp inst / edge</td><td class="num">300-400</td><td class="num">401</td><td class="num">top of band</td></tr>
+        <tr><td>step time</td><td class="num">~8 ms</td><td class="num">8.92 ms</td><td class="num">+11%</td></tr>
+        <tr><td>G2 forward</td><td class="num">70-80 ms</td><td class="num">76.9 ms</td><td class="num">in range</td></tr>
+        <tr><td>speedup over kernel 3</td><td class="num">2.5-3x</td><td class="num">2.44x</td><td class="num">-2% vs band bottom</td></tr>
+        <tr><td>DRAM bandwidth</td><td class="num">1.2 TB/s, 37%</td><td class="num">1.07 TB/s, 32%</td><td class="num">-11%</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+    The three targeted findings moved as intended.
+    Barrier stalls fell from 45.1% of samples to 15.0%.
+    Active threads per instruction rose from 21.2 to 26.5.
+    Spill instructions fell from 113M to 13.5M, which is why DRAM traffic lands under kernel 3's.
+    The cost is occupancy: 22.5 KB of shared memory per block caps residency at 9 blocks of 5 warps per SM, and achieved occupancy falls from 96% to 63%.
+    </p>
+    <p>
+    The profile also confirmed the last prediction.
+    The top stall is now the long scoreboard, which is global memory latency, at 33.3% of samples.
+    Issue is still 76.7% busy, so the kernel sits at the change-over: the next factor of two has to come from the memory system, not the instruction stream.
+    </p>
+
+    <h2 id="roofline">Memory bound on paper, issue bound in practice</h2>
+    <p>
+    Every kernel here does about 5 flop per DRAM byte, well left of the H100 ridge point at 20.
+    A roofline would call all of them memory bound.
+    </p>
+
+    <figure class="figure">
+      <svg class="chart" viewBox="0 0 560 330" role="img" aria-labelledby="f4t">
+        <title id="f4t">Roofline for H100 FP32 with measured points on G2: kernel 1/2 forward 0.50 TFLOP/s at 4.8 flop/B, kernel 2 backward 1.73 at 5.5, kernel 3 forward 2.0 at 4.6, kernel 4 forward 5.1 at 4.8. The memory roof at 4.8 flop/B is about 16 TFLOP/s.</title>
+        <line class="grid" x1="50" y1="35" x2="530" y2="35"/>
+        <line class="grid" x1="50" y1="120" x2="530" y2="120"/>
+        <line class="grid" x1="50" y1="205" x2="530" y2="205"/>
+        <line class="grid" x1="290" y1="35" x2="290" y2="290"/>
+        <line class="axis" x1="50" y1="290" x2="530" y2="290"/>
+        <line class="axis" x1="50" y1="35" x2="50" y2="290"/>
+        <text class="muted" x="44" y="294" text-anchor="end">0.1</text>
+        <text class="muted" x="44" y="209" text-anchor="end">1</text>
+        <text class="muted" x="44" y="124" text-anchor="end">10</text>
+        <text class="muted" x="44" y="39" text-anchor="end">100</text>
+        <text class="muted" x="50" y="308" text-anchor="middle">1</text>
+        <text class="muted" x="290" y="308" text-anchor="middle">10</text>
+        <text class="muted" x="530" y="308" text-anchor="middle">100</text>
+        <text class="muted" x="290" y="326" text-anchor="middle">arithmetic intensity (flop / DRAM byte)</text>
+        <text class="muted" x="56" y="28">FP32 TFLOP/s</text>
+        <polyline class="roof" points="50,160.4 362.2,49.9 530,49.9"/>
+        <text x="372" y="44">66.9 TFLOP/s</text>
+        <text class="muted" x="120" y="122" transform="rotate(-19.5 120 122)">3.35 TB/s</text>
+        <line class="grid" x1="213.4" y1="102.5" x2="213.4" y2="140"/>
+        <circle cx="213.4" cy="102.5" r="3" style="fill: var(--fg)"/>
+        <text class="muted" x="222" y="124">roof at 4.8: 16 TFLOP/s</text>
+        <circle cx="213.4" cy="230.6" r="5" class="k2"/>
+        <text x="222" y="235">k1/2 fwd 0.50</text>
+        <circle cx="227.6" cy="184.8" r="5" style="fill: var(--danger)"/>
+        <text x="236" y="190">k2 bwd 1.73</text>
+        <circle cx="209.1" cy="179.4" r="5" class="k3"/>
+        <text x="200" y="176" text-anchor="end">k3 fwd 2.0</text>
+        <circle cx="213.4" cy="144.8" r="5" class="k4"/>
+        <text x="222" y="149">k4 fwd 5.1</text>
+      </svg>
+      <figcaption class="caption">H100 FP32 roofline with measured G2 points (measured flops over measured DRAM bytes). All four sit at nearly the same intensity, so the roofline cannot tell them apart. What separates them is how far below the roof each one sits, and the profiler names the reason: barriers for kernel 1, instruction issue for kernel 2's backward and kernel 3. Only for kernel 4 is memory latency the top stall.</figcaption>
+    </figure>
+
+    <p>
+    The roofline's verdict was not what limited these kernels for most of their history.
+    The forward started barrier bound, and the backward and kernel 3 sat against instruction issue, at 2 to 3 useful flops per warp instruction.
+    </p>
+    <p>
+    The power-law degrees did not matter either.
+    G3 launches 4M blocks onto roughly 1,000 concurrent block slots, so each slot does about 99,000 edge visits, and the largest node (degree 2,000) is 2% of that.
+    So I shipped no load balancing, which also kept a cross-block reduction off the determinism path.
+    </p>
+
+    <h2 id="hopper">Hopper features I did not use</h2>
+    <p>
+    A Hopper kernel is expected to use Hopper features.
+    I used TMA and mbarriers in kernel 4, but only where a profile asked for them.
+    For the rest I have either a measurement or the arithmetic that ruled it out.
+    </p>
+    <ul>
+      <li><strong>WGMMA.</strong> It needs a 128-thread warpgroup on a tile of at least 64 rows. One edge is a 4x4 by 4x32 product, so 60 of 64 rows would be padding. Batching edges into one tile needs an edge-major layout, which is 8 GiB of per-edge state on G2 against a 5 GiB cap. And floating-point math is only 5.6% of the thread instructions anyway.</li>
+      <li><strong>Async copy pipeline in the backward.</strong> I built one by hand (double buffering, 5 to 3 barriers per edge). G1 forward plus backward was 338 ms before and 338 ms after, because that kernel was issue bound. The kernel 4 ring is the same idea and does win, but only because it also removes instructions.</li>
+      <li><strong>Clusters and L2 persistence.</strong> Two blocks share an expected 3e-4 common neighbours on G2, so clusters have nothing to share. An L2 persisting window would save traffic, but the kernels before kernel 4 ran at 5 to 12% of DRAM bandwidth, so saving traffic could not make them faster.</li>
+    </ul>
+
+    <h2 id="end">What I take from it</h2>
+    <p>
+    I stopped at kernel 4.
+    It reads DRAM at 32% of peak over a scattered gather, and its top stall is now memory latency.
+    The remaining gap to the 48-instruction arithmetic minimum is about 8x, but closing it would return well under 2x, because the memory system is next in line.
+    </p>
+    <p>A few things I would do the same way next time:</p>
+    <ul>
+      <li><strong>Write the prediction before the code.</strong> The traffic models reconciled within 15% every time, once spills were counted separately. When the time did not reconcile, the gap was the diagnosis.</li>
+      <li><strong>Keep a cheap correctness gate.</strong> Bitwise equality with the previous kernel made each rewrite a <code>torch.equal</code> check.</li>
+      <li><strong>Write the decision rule before the measurement.</strong> It stopped me from building a rewrite the backward had already shown would not help.</li>
+      <li><strong>Do not trust the roofline label alone.</strong> "Memory bound" was true on paper for every kernel and the real limit only for the last.</li>
+    </ul>
+    <p>
+    This is the part of performance work I think a system can do: count, predict, profile, compare, and pick the next change from the largest gap.
+    Each step above was mechanical once the profile was in hand.
+    The full report with every profile is in <a href="https://github.com/shijiew555/sheaf_neural_diffusion_kernel">the repo</a>.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

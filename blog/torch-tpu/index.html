@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three silent mismatches between PyTorch on TPU and on GPU - Shijie (Jacob) Wang</title>
+<meta name="description" content="Three TorchTPU bugs where a small semantic mismatch with PyTorch (autocast dtype, output aliasing, RNG state in checkpointing) changed results with no error, and how I fixed and tested each one.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post .fig-svg { width: 100%; max-width: 520px; height: auto; }
+.post .fig-svg text { fill: var(--fg); font: 13px var(--f-mono); }
+.post .fig-svg text.muted { fill: var(--muted); }
+.post .fig-svg text.head { font: 600 13px var(--f-sans); }
+.post .fig-svg text.ok { fill: var(--accent); }
+.post .fig-svg text.bad { fill: var(--danger); }
+.post .fig-svg .cell { fill: var(--panel); stroke: var(--line); }
+.post .fig-svg .cell.w { fill: var(--warm-soft); stroke: var(--warm); }
+.post .fig-svg .bar { fill: var(--accent); }
+.post .fig-svg .rule { stroke: var(--line); }
+.post .fig-svg .keep { fill: var(--accent); }
+.post .fig-svg .keep.bad { fill: var(--danger); }
+.post .fig-svg .drop { fill: none; stroke: var(--muted); }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Three silent mismatches between PyTorch on TPU and on GPU</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#how">How TorchTPU runs PyTorch</a></li>
+        <li><a href="#autocast">Bug 1: autocast picks float16</a></li>
+        <li><a href="#alias">Bug 2: compiled outputs stop aliasing</a></li>
+        <li><a href="#rng">Bug 3: checkpointing draws a new dropout mask</a></li>
+        <li><a href="#pattern">The pattern, and how to check for it</a></li>
+        <li><a href="#limits">What I did not do</a></li>
+      </ol>
+    </nav>
+
+    <p>
+      <a href="https://github.com/google-pytorch/torch_tpu">TorchTPU</a> lets an unchanged PyTorch program run on a Google TPU.
+      The promise is that code written for CUDA gives the same results on TPU.
+      In November 2026 I found three places where it did not, and opened a fix for each one.
+      None of the three is a crash or a slowdown.
+      Each one is a small semantic mismatch that changes the numbers and prints no error: a default dtype, an aliasing promise, and a random number generator state.
+    </p>
+    <p>
+      This post explains how TorchTPU maps PyTorch onto the TPU, then walks through each bug with the reproduction, the cause in the source, the fix, and the test that checks it.
+      The goal is to show why these bugs matter more than their diff size suggests.
+      I think ML systems must be verifiable, and these are exactly the bugs that a speed benchmark never finds.
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>PR</th><th>What PyTorch expects</th><th>What TorchTPU did</th><th>Visible result</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://github.com/google-pytorch/torch_tpu/pull/6931">#6931</a></td><td><code>autocast("tpu")</code> uses bfloat16</td><td>left the float16 default</td><td><code>inf</code></td></tr>
+        <tr><td><a href="https://github.com/google-pytorch/torch_tpu/pull/6934">#6934</a></td><td>views of one output share storage</td><td>returned copies</td><td>stale values</td></tr>
+        <tr><td><a href="https://github.com/google-pytorch/torch_tpu/pull/6967">#6967</a></td><td>device module has <code>_initialized</code></td><td>had no such attribute</td><td>wrong gradients</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+      All three PRs are open and waiting for review as I write this.
+      Each PR says that I tested it on TPU v5e, with torch 2.16.0.dev20261112 and libtpu 0.0.53.1.
+    </p>
+
+    <h2 id="how">How TorchTPU runs PyTorch</h2>
+    <p>
+      You need three facts about TorchTPU to follow the bugs.
+      All three come from the project's own design docs.
+    </p>
+    <p>
+      <strong>It is an out-of-tree backend.</strong>
+      TorchTPU <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/how_torchtpu_works.md#torchtpu-an-out-of-tree-backend-with-autoload-support">registers a C++ backend with the PyTorch dispatcher as <code>PrivateUse1</code></a> and renames it to <code>tpu</code> when the wheel autoloads.
+      It also registers a Python device module, <code>torch.tpu</code>, that mirrors <code>torch.cuda</code>.
+      This is the standard way to add a device to PyTorch without forking it.
+      The cost is that PyTorch core treats the backend as a generic <code>PrivateUse1</code> device, and PyTorch core reads the device module by duck typing.
+      Bugs 1 and 3 live in that gap.
+    </p>
+    <p>
+      <strong>Eager ops become small StableHLO programs.</strong>
+      When the dispatcher calls TorchTPU for an ATen op, TorchTPU <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/how_torchtpu_works.md#capturing-the-graph">creates a "Deferred Op"</a> that can build a StableHLO function for the op, and returns a tensor whose storage points to it.
+      At a synchronization point, TorchTPU groups the pending ops, looks up or compiles a TPU executable through PjRT, and runs it.
+      In the default <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/torchtpu_execution_model.md#strict-eager-mode">strict eager mode</a>, every op is its own executable.
+    </p>
+    <p>
+      <strong><code>torch.compile</code> becomes one StableHLO program, and StableHLO has no in-place writes.</strong>
+      With <code>backend="tpu"</code>, Dynamo hands TorchTPU an FX graph, and TorchTPU <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/how_torchtpu_works.md#torchcompile-support">compiles the whole graph into a single StableHLO program</a> with XLA, not with Inductor.
+      StableHLO is <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/torchtpu_memory_model.md#in-place-mutations-and-buffer-donation">a functional, SSA language</a>, so a program returns new buffers and never writes into old ones.
+      TorchTPU rebuilds PyTorch views and in-place writes on top of that with "view decomposition" and by swapping the buffer behind a storage.
+      Bug 2 lives where a compiled program's output buffers become PyTorch tensors again.
+    </p>
+
+    <h2 id="autocast">Bug 1: autocast picks float16</h2>
+    <p>
+      CUDA code often enables mixed precision with no dtype argument, and on CUDA that means float16.
+      TorchTPU's <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/docs/api_reference.md">API reference</a> says that <code>torch.amp.autocast("tpu")</code> uses bfloat16 by default, which is the TPU's native low-precision type.
+      It did not.
+      This is the reproduction from <a href="https://github.com/google-pytorch/torch_tpu/issues/6930">issue #6930</a>:
+    </p>
+<pre><code class="language-python">import torch
+import torch_tpu
+
+print(torch.get_autocast_dtype("tpu"))
+x = torch.full((4, 4), 300.0, device="tpu")
+with torch.autocast("tpu"):
+    y = x @ x
+print(y.dtype, y[0, 0].item())</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>autocast dtype</th><th><code>y.dtype</code></th><th class="num"><code>y[0, 0]</code></th></tr></thead>
+      <tbody>
+        <tr><td>before #6931</td><td>float16</td><td>float16</td><td class="num">inf</td></tr>
+        <tr><td>after #6931</td><td>bfloat16</td><td>bfloat16</td><td class="num">360448.0</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      The napkin math: each element of <code>y</code> is 4 &times; 300 &times; 300 = 360000.
+      The largest finite float16 is 65504, so float16 overflows to <code>inf</code>.
+      bfloat16 has the exponent range of float32, so the value fits.
+      It does not fit exactly, though: bfloat16 keeps 8 significant bits, so near 2<sup>18</sup> the step between values is 2<sup>11</sup> = 2048, and 360000 rounds to 176 &times; 2048 = 360448.
+      That is the trade bfloat16 makes: range over precision.
+      A user who ported CUDA code to TPU gets the wrong trade with no warning.
+    </p>
+    <h3>Cause</h3>
+    <p>
+      TorchTPU did store bfloat16, in a Python class attribute <code>_autocast_dtype</code> on its device module.
+      But <code>torch.autocast</code> does not read the device module.
+      It reads <code>torch.get_autocast_dtype(device)</code>, which reads a table in PyTorch's C++ core.
+      In <a href="https://github.com/pytorch/pytorch/blob/c6e0b2ad094d2747186247ef514bed6a45396ae8/aten/src/ATen/autocast_mode.cpp#L59-L82"><code>autocast_mode.cpp</code></a> that table has one default per device type, and the entry for <code>PrivateUse1</code> is <code>at::kHalf</code>.
+      The <code>XLA / TPU</code> entry in the same table is bfloat16, but TorchTPU is not the XLA device type, so it gets the generic float16.
+      Two sources of truth disagreed, and PyTorch only reads one of them.
+    </p>
+    <h3>Fix</h3>
+    <p>
+      The fix is one call in the device setup in <code>_loader.py</code>:
+    </p>
+<pre><code class="language-python">torch.set_autocast_dtype(device, device_module._get_autocast_dtype())</code></pre>
+    <p>
+      There is a catch that I wanted to document, not hide.
+      The C++ table is <code>thread_local</code>.
+      So the call sets the default only for the thread that imports TorchTPU.
+      Autograd backward inherits the caller's autocast state, so it is covered, and the PR adds a test that records the dtype inside a custom <code>autograd.Function</code> backward.
+      A Python thread that the user starts later still gets float16.
+      A full fix needs a per-backend default in PyTorch core, so the PR documents the limit in the API reference and tells users to pass <code>dtype=torch.bfloat16</code> in other threads.
+    </p>
+    <p>
+      Two upstream PyTorch tests, <code>test_cache_disabled</code> and <code>test_cast_cache_is_global</code>, count casts of a weight to float16.
+      With the new default the weight is cast to bfloat16, so the PR excludes those two tests for TPU.
+      Those tests check PyTorch's generic float16 default, which is exactly the default that TorchTPU now overrides.
+    </p>
+
+    <h2 id="alias">Bug 2: compiled outputs stop aliasing</h2>
+    <p>
+      In PyTorch, a view shares storage with its base.
+      If a function returns a tensor and views of it, an in-place write to one is visible through the others.
+      Eager mode on CPU, GPU, and TPU does this, and so do the <code>aot_eager</code> and Inductor compile backends.
+      The TPU compile backend did not, as <a href="https://github.com/google-pytorch/torch_tpu/issues/6933">issue #6933</a> shows:
+    </p>
+<pre><code class="language-python">def f(x):
+    y = x * 2
+    return y, y.view(2, 8), y[1:]
+
+x = torch.arange(16.0).view(4, 4).to("tpu")
+a, b, c = torch.compile(f, backend="tpu")(x)
+a.add_(100)
+print(b[0, :3].tolist())
+# eager: [100.0, 102.0, 104.0]
+# compiled on TPU before #6934: [0.0, 2.0, 4.0]</code></pre>
+
+    <figure class="figure">
+      <svg class="fig-svg" viewBox="0 0 332 384" role="img" aria-labelledby="fig1-title">
+        <title id="fig1-title">Eager mode: a, b and c view one storage. Compiled before the fix: three separate buffers, so a write to a does not reach b. Compiled after the fix: one base buffer and three views, as in eager.</title>
+        <text class="head" x="0" y="16">eager (CPU, GPU, or TPU)</text>
+        <text class="muted" x="32" y="41" text-anchor="end">s</text><rect class="cell w" x="40" y="28" width="18" height="18"/><rect class="cell w" x="58" y="28" width="18" height="18"/><rect class="cell w" x="76" y="28" width="18" height="18"/><rect class="cell w" x="94" y="28" width="18" height="18"/><rect class="cell w" x="112" y="28" width="18" height="18"/><rect class="cell w" x="130" y="28" width="18" height="18"/><rect class="cell w" x="148" y="28" width="18" height="18"/><rect class="cell w" x="166" y="28" width="18" height="18"/><rect class="cell w" x="184" y="28" width="18" height="18"/><rect class="cell w" x="202" y="28" width="18" height="18"/><rect class="cell w" x="220" y="28" width="18" height="18"/><rect class="cell w" x="238" y="28" width="18" height="18"/><rect class="cell w" x="256" y="28" width="18" height="18"/><rect class="cell w" x="274" y="28" width="18" height="18"/><rect class="cell w" x="292" y="28" width="18" height="18"/><rect class="cell w" x="310" y="28" width="18" height="18"/>
+        <text x="32" y="62" text-anchor="end">a</text><rect class="bar" x="40" y="54" width="288" height="8" rx="2"/>
+        <text x="32" y="76" text-anchor="end">b</text><rect class="bar" x="40" y="68" width="288" height="8" rx="2"/>
+        <text x="32" y="90" text-anchor="end">c</text><rect class="bar" x="112" y="82" width="216" height="8" rx="2"/>
+        <text class="ok" x="40" y="112">b[0, :3] = [100, 102, 104]</text>
+        <line class="rule" x1="0" y1="126" x2="332" y2="126"/>
+        <text class="head" x="0" y="148">compiled on TPU, before #6934</text>
+        <text x="32" y="173" text-anchor="end">a</text><rect class="cell w" x="40" y="160" width="18" height="18"/><rect class="cell w" x="58" y="160" width="18" height="18"/><rect class="cell w" x="76" y="160" width="18" height="18"/><rect class="cell w" x="94" y="160" width="18" height="18"/><rect class="cell w" x="112" y="160" width="18" height="18"/><rect class="cell w" x="130" y="160" width="18" height="18"/><rect class="cell w" x="148" y="160" width="18" height="18"/><rect class="cell w" x="166" y="160" width="18" height="18"/><rect class="cell w" x="184" y="160" width="18" height="18"/><rect class="cell w" x="202" y="160" width="18" height="18"/><rect class="cell w" x="220" y="160" width="18" height="18"/><rect class="cell w" x="238" y="160" width="18" height="18"/><rect class="cell w" x="256" y="160" width="18" height="18"/><rect class="cell w" x="274" y="160" width="18" height="18"/><rect class="cell w" x="292" y="160" width="18" height="18"/><rect class="cell w" x="310" y="160" width="18" height="18"/>
+        <text x="32" y="195" text-anchor="end">b</text><rect class="cell" x="40" y="182" width="18" height="18"/><rect class="cell" x="58" y="182" width="18" height="18"/><rect class="cell" x="76" y="182" width="18" height="18"/><rect class="cell" x="94" y="182" width="18" height="18"/><rect class="cell" x="112" y="182" width="18" height="18"/><rect class="cell" x="130" y="182" width="18" height="18"/><rect class="cell" x="148" y="182" width="18" height="18"/><rect class="cell" x="166" y="182" width="18" height="18"/><rect class="cell" x="184" y="182" width="18" height="18"/><rect class="cell" x="202" y="182" width="18" height="18"/><rect class="cell" x="220" y="182" width="18" height="18"/><rect class="cell" x="238" y="182" width="18" height="18"/><rect class="cell" x="256" y="182" width="18" height="18"/><rect class="cell" x="274" y="182" width="18" height="18"/><rect class="cell" x="292" y="182" width="18" height="18"/><rect class="cell" x="310" y="182" width="18" height="18"/>
+        <text x="32" y="217" text-anchor="end">c</text><rect class="cell" x="40" y="204" width="18" height="18"/><rect class="cell" x="58" y="204" width="18" height="18"/><rect class="cell" x="76" y="204" width="18" height="18"/><rect class="cell" x="94" y="204" width="18" height="18"/><rect class="cell" x="112" y="204" width="18" height="18"/><rect class="cell" x="130" y="204" width="18" height="18"/><rect class="cell" x="148" y="204" width="18" height="18"/><rect class="cell" x="166" y="204" width="18" height="18"/><rect class="cell" x="184" y="204" width="18" height="18"/><rect class="cell" x="202" y="204" width="18" height="18"/><rect class="cell" x="220" y="204" width="18" height="18"/><rect class="cell" x="238" y="204" width="18" height="18"/>
+        <text class="bad" x="40" y="242">b[0, :3] = [0, 2, 4]</text>
+        <line class="rule" x1="0" y1="256" x2="332" y2="256"/>
+        <text class="head" x="0" y="278">compiled on TPU, after #6934</text>
+        <text class="muted" x="32" y="303" text-anchor="end">s</text><rect class="cell w" x="40" y="290" width="18" height="18"/><rect class="cell w" x="58" y="290" width="18" height="18"/><rect class="cell w" x="76" y="290" width="18" height="18"/><rect class="cell w" x="94" y="290" width="18" height="18"/><rect class="cell w" x="112" y="290" width="18" height="18"/><rect class="cell w" x="130" y="290" width="18" height="18"/><rect class="cell w" x="148" y="290" width="18" height="18"/><rect class="cell w" x="166" y="290" width="18" height="18"/><rect class="cell w" x="184" y="290" width="18" height="18"/><rect class="cell w" x="202" y="290" width="18" height="18"/><rect class="cell w" x="220" y="290" width="18" height="18"/><rect class="cell w" x="238" y="290" width="18" height="18"/><rect class="cell w" x="256" y="290" width="18" height="18"/><rect class="cell w" x="274" y="290" width="18" height="18"/><rect class="cell w" x="292" y="290" width="18" height="18"/><rect class="cell w" x="310" y="290" width="18" height="18"/>
+        <text x="32" y="324" text-anchor="end">a</text><rect class="bar" x="40" y="316" width="288" height="8" rx="2"/>
+        <text x="32" y="338" text-anchor="end">b</text><rect class="bar" x="40" y="330" width="288" height="8" rx="2"/>
+        <text x="32" y="352" text-anchor="end">c</text><rect class="bar" x="112" y="344" width="216" height="8" rx="2"/>
+        <text class="ok" x="40" y="374">b[0, :3] = [100, 102, 104]</text>
+      </svg>
+      <figcaption class="caption">
+        Where the bytes of <code>a</code>, <code>b</code> and <code>c</code> live, and which bytes <code>a.add_(100)</code> writes (shaded).
+        Row <code>s</code> is the shared storage.
+        A bar is a view: <code>c = y[1:]</code> starts four elements into the same storage.
+        Before the fix, the compiled graph returned three separate buffers, so the write to <code>a</code> never reached <code>b</code>.
+        After the fix, the graph returns one base buffer and the three outputs are views of it again.
+      </figcaption>
+    </figure>
+
+    <p>
+      The numbers are the clearest part: the outputs had the right values when they were returned, and turned stale only after a write.
+      A test that checks output values right after the call passes.
+      Only a test that writes and then reads through another output fails.
+    </p>
+    <h3>Cause</h3>
+    <p>
+      A compiled StableHLO program returns a list of buffers, and TorchTPU must turn that list back into the FX graph's outputs.
+      The function that does this, <code>_process_fx_outputs</code> in <a href="https://github.com/google-pytorch/torch_tpu/blob/ff849e88e386c1a80c92230582e05b4bde94d50d/src/torch_tpu/_internal/export/export.py#L389-L411"><code>export.py</code></a>, deduplicates outputs with a key of data pointer plus layout (dtype, shape, stride, storage offset).
+      Two outputs share a buffer only if they are <em>the same view</em>.
+      <code>y</code>, <code>y.view(2, 8)</code> and <code>y[1:]</code> are three different views, so each one became its own graph output with its own buffer.
+    </p>
+    <p>
+      Why did nobody see this earlier?
+      With <code>x.requires_grad_()</code>, the output is correct.
+      AOTAutograd regenerates views for outputs that require grad, so training graphs were fine.
+      For other outputs, AOTAutograd expects the backend to keep the views, and the TPU backend did not.
+      So the bug only hits outputs that do not require grad, for example in inference.
+    </p>
+    <h3>Fix</h3>
+    <p>
+      The fix groups the outputs by their storage, and returns each group as views of one graph output that covers the whole storage:
+    </p>
+    <ol>
+      <li>Group the tensor outputs by <code>(untyped_storage().data_ptr(), dtype)</code>.</li>
+      <li>Skip groups where all outputs are the same view, because the old dedup already handles them.</li>
+      <li>Pick a base: an output of the group that is contiguous, has offset 0, and covers every byte of the storage.
+        If there is none (for example, the function returns only <code>y[0]</code> and <code>y[1:]</code>), add a flat <code>as_strided</code> view of the storage as an extra graph output.</li>
+      <li>After the program runs, rebuild every other output with <code>base.as_strided(shape, stride, offset)</code>.</li>
+    </ol>
+    <p>
+      One detail is easy to get wrong.
+      <code>tensor.data_ptr()</code> is 0 for every tensor with no elements, so a key built on it would put an empty slice in the same group as an unrelated empty tensor.
+      The fix keys on the storage pointer, skips storages with zero bytes, and the test has an <code>_empty_slice</code> case for it.
+    </p>
+    <p>
+      The fix keeps the C++ <code>FxOutputReconstructor</code> fast path for graphs with no aliased outputs, so most graphs see no change.
+      Two cases keep the old behavior: graphs with bounded dynamism, where TorchTPU computes output shapes from the original outputs and cannot add a base, and views that reinterpret the storage as a different dtype.
+      A side effect is a memory saving: the graph now returns one device buffer per storage, not one per aliased output.
+    </p>
+    <p>
+      The new <a href="https://github.com/google-pytorch/torch_tpu/pull/6934/files">test</a> is a differential test.
+      It runs seven functions (views and a slice, a transpose, views without their base, <code>split</code>, an empty slice, a duplicated output, and independent outputs) with and without <code>requires_grad</code>.
+      For each one it compares two things against CPU eager: which outputs share storage, and every output's values after <code>outputs[0].add_(100)</code>.
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Test (<code>tests/compile/</code>)</th><th>main</th><th>this branch</th></tr></thead>
+      <tbody>
+        <tr><td><code>output_alias_test</code> (new)</td><td>6 failed, 1 error of 15</td><td>15 passed</td></tr>
+        <tr><td><code>fx_output_reconstructor_test</code></td><td>19 passed</td><td>19 passed</td></tr>
+        <tr><td><code>small_graph_test</code></td><td>75 passed, 3 skipped</td><td>75 passed, 3 skipped</td></tr>
+        <tr><td><code>clone_mutated_returned_placeholders_test</code></td><td>42 passed</td><td>42 passed</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      The PR lists nine more compile test files that give the same result on main and on the branch.
+    </p>
+
+    <h2 id="rng">Bug 3: checkpointing draws a new dropout mask</h2>
+    <p>
+      Activation checkpointing trades compute for memory.
+      In the forward pass, <code>torch.utils.checkpoint</code> runs a function without saving its activations.
+      In the backward pass, it runs the function again to get them back.
+      For this to be correct, the second run must compute the same thing as the first.
+      If the function uses dropout, the second run must draw the same random mask, so checkpoint saves the RNG state in forward and restores it before the recompute.
+    </p>
+    <p>
+      On TPU it did not, and the gradients were wrong with no error and no warning.
+      This affects every eager model that uses activation checkpointing with dropout, for example Hugging Face's <code>gradient_checkpointing_enable()</code>.
+      The reproduction from <a href="https://github.com/google-pytorch/torch_tpu/issues/6966">issue #6966</a> computes the same gradient with and without checkpointing, from the same seed:
+    </p>
+<pre><code class="language-python">for dev in ("cpu", "tpu"):
+    for reentrant in (True, False):
+        torch.manual_seed(0)
+        lin = nn.Linear(8, 8).to(dev)
+        drop = nn.Dropout(0.5)
+        f = lambda x: drop(lin(x))
+        x = torch.randn(4, 8, device=dev, requires_grad=True)
+        torch.manual_seed(1)
+        cp.checkpoint(f, x, use_reentrant=reentrant).sum().backward()
+        g_ckpt = x.grad.clone()
+        x.grad = None
+        torch.manual_seed(1)
+        f(x).sum().backward()
+        print(dev, reentrant, (g_ckpt - x.grad).abs().max().item())</code></pre>
+    <p>
+      On CPU all lines print <code>0.0</code>.
+      On TPU both <code>use_reentrant</code> modes printed <code>1.5137939453125</code>.
+    </p>
+    <h3>Cause</h3>
+    <p>
+      Here is the check, shortened, in <a href="https://github.com/pytorch/pytorch/blob/c6e0b2ad094d2747186247ef514bed6a45396ae8/torch/utils/checkpoint.py#L265-L275"><code>torch/utils/checkpoint.py</code></a> (the non-reentrant path has <a href="https://github.com/pytorch/pytorch/blob/c6e0b2ad094d2747186247ef514bed6a45396ae8/torch/utils/checkpoint.py#L1996-L2006">the same check</a>):
+    </p>
+<pre><code class="language-python">if preserve_rng_state:
+    ctx.fwd_cpu_state = torch.get_rng_state()
+    # Don't eagerly initialize the cuda context by accident.
+    ctx.had_device_in_fwd = False
+    device_module = _get_device_module(ctx.device_type)
+    if getattr(device_module, "_initialized", False):
+        ctx.had_device_in_fwd = True
+        ctx.fwd_devices, ctx.fwd_device_states = get_device_states(*args)</code></pre>
+    <p>
+      Checkpoint always saves the CPU RNG state.
+      It saves the device RNG state only if the device module has a true <code>_initialized</code> attribute.
+      <code>torch.cuda</code> has one.
+      <code>torch.tpu</code> had a public <code>is_initialized()</code> method, but no private <code>_initialized</code>.
+      <code>getattr</code> with a default turned the missing attribute into <code>False</code>, so checkpoint never saved the TPU RNG state, and the recompute drew from wherever the TPU generator had advanced to.
+    </p>
+
+    <figure class="figure">
+      <svg class="fig-svg" viewBox="0 0 400 316" role="img" aria-labelledby="fig2-title">
+        <title id="fig2-title">Before the fix, the forward pass draws dropout mask A from TPU generator state s0, and the recompute draws a different mask B from state s1. After the fix, checkpoint saves s0 and restores it, so the recompute draws mask A again.</title>
+        <text class="head" x="100" y="16" text-anchor="middle">forward (no grad)</text>
+        <text class="head" x="300" y="16" text-anchor="middle">backward: recompute</text>
+        <line class="rule" x1="0" y1="28" x2="400" y2="28"/>
+        <text class="head" x="0" y="50">before the fix</text>
+        <text x="100" y="74" text-anchor="middle">TPU state not saved</text><text class="muted" x="100" y="94" text-anchor="middle">draws from s0</text><rect class="keep" x="22" y="106" width="14" height="14"/><rect class="drop" x="42.5" y="106.5" width="13" height="13"/><rect class="keep" x="62" y="106" width="14" height="14"/><rect class="keep" x="82" y="106" width="14" height="14"/><rect class="drop" x="102.5" y="106.5" width="13" height="13"/><rect class="drop" x="122.5" y="106.5" width="13" height="13"/><rect class="keep" x="142" y="106" width="14" height="14"/><rect class="drop" x="162.5" y="106.5" width="13" height="13"/><text x="100" y="144" text-anchor="middle">mask A</text>
+        <text x="300" y="74" text-anchor="middle">nothing to restore</text><text class="muted" x="300" y="94" text-anchor="middle">draws from s1</text><rect class="drop" x="222.5" y="106.5" width="13" height="13"/><rect class="keep bad" x="242" y="106" width="14" height="14"/><rect class="keep bad" x="262" y="106" width="14" height="14"/><rect class="drop" x="282.5" y="106.5" width="13" height="13"/><rect class="keep bad" x="302" y="106" width="14" height="14"/><rect class="drop" x="322.5" y="106.5" width="13" height="13"/><rect class="drop" x="342.5" y="106.5" width="13" height="13"/><rect class="keep bad" x="362" y="106" width="14" height="14"/><text class="bad" x="300" y="144" text-anchor="middle">mask B: wrong grads</text>
+        <line class="rule" x1="0" y1="162" x2="400" y2="162"/>
+        <text class="head" x="0" y="184">after the fix</text>
+        <text x="100" y="208" text-anchor="middle">saves TPU state s0</text><text class="muted" x="100" y="228" text-anchor="middle">draws from s0</text><rect class="keep" x="22" y="240" width="14" height="14"/><rect class="drop" x="42.5" y="240.5" width="13" height="13"/><rect class="keep" x="62" y="240" width="14" height="14"/><rect class="keep" x="82" y="240" width="14" height="14"/><rect class="drop" x="102.5" y="240.5" width="13" height="13"/><rect class="drop" x="122.5" y="240.5" width="13" height="13"/><rect class="keep" x="142" y="240" width="14" height="14"/><rect class="drop" x="162.5" y="240.5" width="13" height="13"/><text x="100" y="278" text-anchor="middle">mask A</text>
+        <text x="300" y="208" text-anchor="middle">restores s0</text><text class="muted" x="300" y="228" text-anchor="middle">draws from s0</text><rect class="keep" x="222" y="240" width="14" height="14"/><rect class="drop" x="242.5" y="240.5" width="13" height="13"/><rect class="keep" x="262" y="240" width="14" height="14"/><rect class="keep" x="282" y="240" width="14" height="14"/><rect class="drop" x="302.5" y="240.5" width="13" height="13"/><rect class="drop" x="322.5" y="240.5" width="13" height="13"/><rect class="keep" x="342" y="240" width="14" height="14"/><rect class="drop" x="362.5" y="240.5" width="13" height="13"/><text class="ok" x="300" y="278" text-anchor="middle">mask A: same grads</text>
+        <text class="muted" x="200" y="306" text-anchor="middle">then fork_rng puts the generator back to s1</text>
+      </svg>
+      <figcaption class="caption">
+        The TPU random generator state across one checkpointed dropout layer.
+        A filled square is a kept element and an empty square is a dropped one (the patterns are for illustration).
+        The forward pass moves the generator from s0 to s1.
+        Before the fix, the recompute starts from s1 and drops different elements, so backward computes the gradient of a different function than forward did.
+      </figcaption>
+    </figure>
+
+    <h3>Fix</h3>
+    <p>
+      The fix adds <code>_initialized</code> as a property on the metaclass of the TPU device module, with the same check as <code>is_initialized()</code>, and makes <code>is_initialized()</code> return it:
+    </p>
+<pre><code class="language-python">@property
+def _initialized(cls) -> bool:
+    return (
+        not cls._public_module()._is_in_bad_fork()
+        and _device_ops_backend._is_initialized()
+    )</code></pre>
+    <p>
+      Two choices here are deliberate.
+      It is a property, not a flag that someone must remember to set, so it can never disagree with <code>is_initialized()</code>.
+      And it skips the "experimental API" warning that <code>is_initialized()</code> prints, because checkpoint reads it on every call.
+      I also checked that <code>torch.utils.checkpoint</code> is the only reader of <code>_initialized</code> in PyTorch, so the new attribute changes no other code path.
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Check</th><th class="num">before</th><th class="num">after</th></tr></thead>
+      <tbody>
+        <tr><td>Repro script, max gradient difference on TPU</td><td class="num">1.51</td><td class="num">0.0</td></tr>
+        <tr><td>Two <code>TransformerEncoderLayer(dropout=0.1)</code>, relative gradient difference</td><td class="num">0.705</td><td class="num">0</td></tr>
+        <tr><td>New <code>rng_cuda_ref_test</code> cases (2)</td><td class="num">fail</td><td class="num">pass</td></tr>
+        <tr><td><code>device_module_test_tpu</code> (41)</td><td class="num">1 fails</td><td class="num">pass</td></tr>
+      </tbody>
+    </table></div>
+    <p>
+      A relative gradient difference of 0.705 on two standard transformer layers is not noise.
+      It is a different gradient.
+      Nothing in the run reports it, so the only way to see it is to compare against a reference.
+    </p>
+
+    <h2 id="pattern">The pattern, and how to check for it</h2>
+    <p>
+      The three bugs have the same shape.
+      PyTorch core makes an assumption about a device backend that no interface states:
+    </p>
+    <ul>
+      <li>a per-device default in a C++ table, where an out-of-tree backend gets the generic <code>PrivateUse1</code> entry,</li>
+      <li>an aliasing promise that AOTAutograd leaves to the backend for outputs that do not require grad,</li>
+      <li>a private attribute that <code>torch.utils.checkpoint</code> reads with <code>getattr(..., False)</code>.</li>
+    </ul>
+    <p>
+      When the backend does not meet the assumption, PyTorch does not fail.
+      It falls back to a default that is valid for some other device, and computes a different answer.
+      <code>getattr</code> with a default is a good example: it is the right choice for "do not initialize CUDA by accident", and it is also what turned a missing attribute into wrong gradients.
+    </p>
+    <p>
+      Each fix is small, from one line to about 150.
+      The work is in finding the assumption and proving the fix.
+      All three PRs prove the fix the same way: run the same program on a reference and on TPU, and compare.
+      The reference is CPU eager for aliasing, the non-checkpointed run for RNG, and the documented dtype for autocast.
+      The tests compare behavior that users depend on (values after a write, gradients, output dtype), not internal state.
+      Each new test fails before its fix and passes after it.
+    </p>
+    <p>
+      This is why I think backends need differential tests against a reference device as a first-class check, not only speed benchmarks and op-level unit tests.
+      An op-level test of <code>dropout</code> passes.
+      An op-level test of <code>view</code> passes.
+      The bugs are in how PyTorch's frameworks (autocast, AOTAutograd, checkpoint) combine ops, and only an end-to-end comparison sees them.
+      If we want ML systems where you state the intent and the system makes it fast, we first need the system to prove it still computes what you asked for.
+    </p>
+
+    <h2 id="limits">What I did not do</h2>
+    <ul>
+      <li>I did not build these commits with Bazel.
+        Each PR says that I ran the tests with a TorchTPU wheel built from an earlier commit and the branch's Python sources on <code>PYTHONPATH</code>.
+        The changes are Python only, but CI is the real check.</li>
+      <li>The autocast fix covers the importing thread and autograd backward, not threads started later.
+        That needs a per-backend default in PyTorch core.</li>
+      <li>The aliasing fix does not cover bounded-dynamism graphs or views with a different dtype.</li>
+      <li>Some tests fail the same way with and without my changes in my environment, for example <code>test_autocast_rnn</code> and one <code>backend_serialization_test</code> case.
+        Each PR lists them, with the reason when I know it.</li>
+    </ul>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

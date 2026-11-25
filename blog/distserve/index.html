@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goodput, not throughput: splitting prefill and decode - Shijie (Jacob) Wang</title>
+<meta name="description" content="Why LLM serving should be measured as goodput under a latency SLO, why prefill and decode fight on one GPU, and what it takes to move the KV cache between them.">
+<link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../../assets/css/site.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+<script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<style>
+.post svg.fig { width: 100%; height: auto; font-family: "IBM Plex Sans", sans-serif; }
+.post svg.fig text { fill: var(--fg); font-size: 12px; }
+.post svg.fig text.m { fill: var(--muted); font-size: 11px; }
+.post svg.fig .pre { fill: var(--warm); }
+.post svg.fig .dec { fill: var(--accent); }
+.post svg.fig .ax { stroke: var(--muted); stroke-width: 1; fill: none; }
+.post svg.fig .slo { stroke: var(--danger); stroke-width: 1.2; stroke-dasharray: 5 4; fill: none; }
+.post svg.fig .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.2; }
+.post svg.fig .arrow { stroke: var(--fg); stroke-width: 1.4; fill: none; }
+.post .katex-display { overflow-x: auto; overflow-y: hidden; }
+</style>
+</head>
+<body data-page="blog">
+<!-- header -->
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header"><div class="wrap">
+  <a class="brand" href="../../index.html">shijie (jacob) wang</a>
+  <nav class="nav" aria-label="Main">
+    <a class="nav-home" href="../../index.html">Home</a>
+    <a class="nav-blog" href="../../blog/index.html">Blog</a>
+    <a class="nav-works" href="../../works/index.html">Engineering Works</a>
+    <button class="theme-toggle" type="button" aria-label="Switch theme" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg>
+    </button>
+  </nav>
+</div></header>
+<!-- /header -->
+
+<main id="main" class="wrap narrow">
+  <article class="post">
+    <header class="post-head">
+      <p><a class="home" href="../index.html">&larr; all posts</a></p>
+      <h1>Goodput, not throughput: splitting prefill and decode</h1>
+      <time datetime="2026-11-25">2026-11-25</time>
+    </header>
+
+    <nav class="toc" aria-label="Contents">
+      <strong>Contents</strong>
+      <ol>
+        <li><a href="#two-phases">Two phases, two latencies</a></li>
+        <li><a href="#interference">Why the phases fight on one GPU</a></li>
+        <li><a href="#goodput">Goodput under an SLO</a></li>
+        <li><a href="#my-part">What I worked on</a></li>
+        <li><a href="#kv">Moving the KV cache</a></li>
+        <li><a href="#ucx">UCX over InfiniBand</a></li>
+        <li><a href="#limits">What is not done</a></li>
+      </ol>
+    </nav>
+
+    <p>
+      This post explains one idea: an LLM server should be judged by how many requests per second it can serve while still meeting its latency targets, not by how many tokens per second it can push.
+      That number is called goodput.
+      Once you measure goodput, a design that looks wasteful starts to make sense: run the prompt phase (prefill) and the token-by-token phase (decode) on different GPUs, and ship the KV cache between them.
+    </p>
+    <p>
+      I worked on this at <a href="https://hao-ai-lab.github.io/">Hao AI Lab</a> at UC San Diego, on the DistServe code base, which builds disaggregated serving on top of vLLM.
+      With orchestration and profiling tools, we increased vLLM serving throughput by 2.3x at a P99 SLO of 200 ms TTFT and 50 ms TPOT.<!-- CONFIRM: model, GPU type and count, workload/dataset, and baseline configuration behind the 2.3x; also whether "throughput" here is requests/s and whether Jacob ran this measurement himself. -->
+      My own code was mostly the plumbing under that number: running prefill and decode as separate servers, profiling how fast data moves between nodes, and a UCX communicator that moves GPU tensors over InfiniBand at close to line rate.
+      The concepts come from the DistServe paper (<a href="https://arxiv.org/abs/2401.09670">Zhong et al., OSDI '24</a>).
+    </p>
+
+    <h2 id="two-phases">Two phases, two latencies</h2>
+    <p>
+      An LLM request runs in two phases.
+      Prefill reads the whole prompt in one forward pass, writes the key and value tensors for every prompt token into the KV cache, and produces the first output token.
+      Decode then produces one token per forward pass, and each pass reads the full KV cache so far.
+    </p>
+    <p>
+      The two phases stress the GPU in opposite ways.
+      Prefill processes hundreds or thousands of tokens at once, so its matrix multiplies are large and it is compute-bound.
+      Decode processes one new token per request, so each step loads all the weights and the KV cache to do very little math, and it is memory-bandwidth-bound.
+      Decode only gets efficient when many requests are batched together.
+    </p>
+    <p>
+      Users feel the two phases as two different latencies, and the DistServe paper defines an SLO for each:
+    </p>
+    <ul>
+      <li><strong>TTFT</strong>, time to first token: how long until the answer starts. This is the queueing time plus the prefill time.</li>
+      <li><strong>TPOT</strong>, time per output token: the average time between later tokens of one request. This sets how fast the text streams.</li>
+    </ul>
+    <p>
+      The total latency of a request is TTFT plus TPOT times the number of generated tokens.
+      A chatbot wants a short TTFT and a TPOT faster than people read.
+      A summarizer can wait longer for the first token.
+      The SLO in my work was strict on both: 200 ms TTFT and 50 ms TPOT, at P99.
+    </p>
+
+    <h2 id="interference">Why the phases fight on one GPU</h2>
+    <p>
+      A normal vLLM deployment runs both phases on the same GPUs and mixes them in one continuous batch.
+      That is good for raw utilization, but it couples the two latencies.
+      Figure 1 shows the problem on a timeline.
+    </p>
+
+    <figure class="figure">
+      <svg class="fig" viewBox="0 0 640 260" role="img" aria-labelledby="f1t">
+        <title id="f1t">Timeline of prefill and decode on one GPU compared with two GPUs</title>
+        <text x="0" y="16" style="font-weight:600">Colocated: one GPU runs both phases</text>
+        <text class="m" x="0" y="52">GPU 0</text>
+        <rect class="dec" x="100" y="36" width="30" height="26" rx="3"/>
+        <rect class="dec" x="134" y="36" width="30" height="26" rx="3"/>
+        <rect class="pre" x="168" y="36" width="120" height="26" rx="3"/>
+        <text x="200" y="54" style="fill:var(--bg)">prefill B</text>
+        <rect class="dec" x="292" y="36" width="30" height="26" rx="3"/>
+        <rect class="dec" x="326" y="36" width="30" height="26" rx="3"/>
+        <rect class="pre" x="360" y="36" width="120" height="26" rx="3"/>
+        <text x="392" y="54" style="fill:var(--bg)">prefill C</text>
+        <rect class="dec" x="484" y="36" width="30" height="26" rx="3"/>
+        <rect class="dec" x="518" y="36" width="30" height="26" rx="3"/>
+        <rect class="dec" x="552" y="36" width="30" height="26" rx="3"/>
+        <path class="arrow" d="M164,74 L292,74 M164,69 L164,79 M292,69 L292,79"/>
+        <text class="m" x="168" y="92">decode of running requests stalls: TPOT spikes</text>
+
+        <text x="0" y="132" style="font-weight:600">Disaggregated: one GPU per phase</text>
+        <text class="m" x="0" y="164">prefill GPU</text>
+        <rect class="pre" x="168" y="148" width="120" height="26" rx="3"/>
+        <text x="200" y="166" style="fill:var(--bg)">prefill B</text>
+        <rect class="pre" x="292" y="148" width="120" height="26" rx="3"/>
+        <text x="324" y="166" style="fill:var(--bg)">prefill C</text>
+        <text class="m" x="0" y="224">decode GPU</text>
+        <g class="dec">
+          <rect x="100" y="208" width="30" height="26" rx="3"/><rect x="134" y="208" width="30" height="26" rx="3"/>
+          <rect x="168" y="208" width="30" height="26" rx="3"/><rect x="202" y="208" width="30" height="26" rx="3"/>
+          <rect x="236" y="208" width="30" height="26" rx="3"/><rect x="270" y="208" width="30" height="26" rx="3"/>
+          <rect x="304" y="208" width="30" height="26" rx="3"/><rect x="338" y="208" width="30" height="26" rx="3"/>
+          <rect x="372" y="208" width="30" height="26" rx="3"/><rect x="406" y="208" width="30" height="26" rx="3"/>
+          <rect x="440" y="208" width="30" height="26" rx="3"/><rect x="474" y="208" width="30" height="26" rx="3"/>
+          <rect x="508" y="208" width="30" height="26" rx="3"/><rect x="542" y="208" width="30" height="26" rx="3"/>
+          <rect x="576" y="208" width="30" height="26" rx="3"/>
+        </g>
+        <path class="arrow" d="M288,176 L304,206 M298,200 L304,206 L305,198"/>
+        <path class="arrow" d="M412,176 L428,206 M422,200 L428,206 L429,198"/>
+        <text class="m" x="440" y="192">KV cache sent to decode GPU</text>
+        <text class="m" x="100" y="254">time &#8594;</text>
+      </svg>
+      <figcaption class="caption">
+        Figure 1 (schematic, not to scale).
+        Top: when new prompts B and C arrive, the shared GPU runs their long prefills, and every running request waits for its next token.
+        Bottom: the prefill GPU only does prefills, the decode GPU steps at a steady pace, and the only new cost is the KV cache transfer (arrows).
+      </figcaption>
+    </figure>
+
+    <p>
+      The interference goes both ways.
+      Adding a prefill to a decode batch makes that step much slower, so TPOT goes up.
+      Holding prefills back to protect TPOT makes new requests wait, so TTFT goes up.
+      Chunked prefill (split the prompt into pieces and mix the pieces into decode steps) softens the spikes, but the paper points out that it reloads the KV cache of earlier chunks for every new chunk, and it still makes the two phases share one batch.
+    </p>
+    <p>
+      There is a second, quieter coupling: both phases must use the same GPUs and the same parallelism plan.
+      Prefill wants more tensor parallelism to cut its latency.
+      Decode wants a big batch and enough memory for KV cache.
+      On shared GPUs you pick one plan for both, and you usually overprovision to meet the tighter of the two SLOs.
+    </p>
+    <p>
+      The paper puts numbers on this with a 13B model on one A100 and a synthetic workload (512 input tokens, 64 output tokens).
+      Colocated, the GPU can serve about 1.6 requests per second within the SLOs.
+      A GPU that only does prefill can serve 5.6 rps, and a GPU that only does decode can serve 10 rps.
+      So two prefill GPUs plus one decode GPU serve about 10 rps in total, or 3.3 rps per GPU: 2.1x more than colocation, with no new kernels.
+    </p>
+
+    <h2 id="goodput">Goodput under an SLO</h2>
+    <p>
+      That last comparison is in requests per second <em>per GPU, within the SLO</em>.
+      This is the metric the whole design is built around, so it is worth being precise.
+    </p>
+    <div class="note">
+      <strong>Goodput</strong> is the highest request rate a system can sustain while a target fraction of requests (the SLO attainment target) meets both the TTFT and the TPOT limits.
+      <strong>Per-GPU goodput</strong> divides that rate by the number of GPUs used.
+    </div>
+    <p>
+      Throughput asks "how much work can this GPU do?".
+      Goodput asks "how much work can this GPU do that a user would accept?".
+      The difference matters because the easiest way to raise throughput is to batch more, and batching more is exactly what breaks TPOT.
+      A server can report more tokens per second and still be worse, if one request in ten now streams too slowly.
+    </p>
+    <p>
+      The percentile is part of the definition.
+      The paper mostly uses 90% attainment.
+      The SLO in my work was P99: 99 out of 100 requests must have TTFT at most 200 ms and TPOT at most 50 ms.
+      P99 is much harder than the mean, because the tail is where interference lives: the unlucky request whose decode step shared a batch with a long prefill.
+    </p>
+    <p>
+      Why does latency collapse so suddenly as load goes up?
+      The paper models the prefill phase as an M/D/1 queue: requests arrive at random at rate \(R\), and each prefill takes a fixed time \(D\).
+      Then the average TTFT is
+    </p>
+    <p>\[ \text{TTFT}_{\text{avg}} = D + \frac{R D^2}{2(1 - R D)}. \]</p>
+    <p>
+      The first term is the work itself.
+      The second term is time in the queue, and it goes to infinity as utilization \(RD\) approaches 1.
+      This is why latency curves look flat and then turn up like a wall, and why goodput is the point just before the wall.
+      Disaggregation does not make \(D\) smaller.
+      It removes decode work from the prefill queue and prefill work from the decode steps, so each wall moves to the right.
+    </p>
+
+    <figure class="figure">
+      <svg class="fig" viewBox="0 0 640 262" role="img" aria-labelledby="f2t">
+        <title id="f2t">Illustration: P99 TTFT and TPOT, divided by their SLO, as request rate grows</title>
+        <path class="ax" d="M40,200 L280,200 M40,200 L40,15"/>
+        <path class="ax" d="M370,200 L610,200 M370,200 L370,15"/>
+        <path class="slo" d="M40,110 L280,110"/>
+        <path class="slo" d="M370,110 L610,110"/>
+        <text class="m" x="2" y="114">SLO</text>
+        <text class="m" x="22" y="204">0</text>
+        <text class="m" x="352" y="204">0</text>
+        <path d="M40.0,173.0 L64.0,169.0 L88.0,163.4 L112.0,154.6 L125.3,147.3 L136.0,139.2 L144.0,131.2 L152.0,120.5 L157.3,111.1 L162.7,99.1 L168.0,83.0 L173.3,60.5 L176.0,45.5 L178.7,26.8 L181.4,15.5" style="fill:none;stroke:var(--warm);stroke-width:2"/>
+        <path d="M40.0,159.5 L64.0,156.8 L88.0,152.3 L104.0,147.2 L117.3,139.9 L125.3,132.9 L130.7,126.1 L136.0,116.3 L138.7,109.5 L141.3,100.9 L144.0,89.3 L146.7,73.1 L149.3,48.8 L152.0,15.5" style="fill:none;stroke:var(--accent);stroke-width:2"/>
+        <path d="M370.0,177.5 L410.0,174.2 L450.0,169.3 L490.0,161.6 L516.7,153.4 L538.0,143.1 L554.0,131.5 L564.7,120.4 L572.7,109.1 L580.7,93.9 L586.0,80.3 L591.4,62.6 L596.7,38.4 L602.0,15.5" style="fill:none;stroke:var(--warm);stroke-width:2"/>
+        <path d="M370.0,173.0 L410.0,170.0 L450.0,165.4 L490.0,157.0 L514.0,147.9 L530.0,137.8 L543.4,124.3 L551.4,111.8 L556.7,100.3 L562.0,84.6 L567.4,62.0 L572.7,26.4 L575.4,15.5" style="fill:none;stroke:var(--accent);stroke-width:2"/>
+        <path d="M138.5,110 L138.5,200" style="stroke:var(--fg);stroke-width:1;stroke-dasharray:2 3"/>
+        <path d="M552.3,110 L552.3,200" style="stroke:var(--fg);stroke-width:1;stroke-dasharray:2 3"/>
+        <circle cx="138.5" cy="110" r="4" style="fill:var(--fg)"/>
+        <circle cx="552.3" cy="110" r="4" style="fill:var(--fg)"/>
+        <text x="146" y="190">goodput</text>
+        <text x="482" y="190">goodput</text>
+        <text x="40" y="222" style="font-weight:600">Colocated</text>
+        <text class="m" x="40" y="238">TPOT hits the SLO first</text>
+        <text x="370" y="222" style="font-weight:600">Disaggregated</text>
+        <text class="m" x="370" y="238">both walls move right</text>
+        <text class="m" x="200" y="214">rate per GPU &#8594;</text>
+        <text class="m" x="530" y="214">rate per GPU &#8594;</text>
+        <rect x="200" y="22" width="14" height="3" style="fill:var(--warm)"/><text class="m" x="218" y="27">P99 TTFT / SLO</text>
+        <rect x="200" y="40" width="14" height="3" style="fill:var(--accent)"/><text class="m" x="218" y="45">P99 TPOT / SLO</text>
+        <text class="m" x="40" y="256">Illustration of the concept, not measured data.</text>
+      </svg>
+      <figcaption class="caption">
+        Figure 2 (illustration).
+        Each curve is a P99 latency divided by its SLO limit, so the dashed line at 1.0 is the SLO for both.
+        Goodput is the highest rate where both curves are still under the line.
+        In the colocated system, interference makes TPOT hit the line first, long before the GPU is "full".
+        Splitting the phases moves both curves to the right, and the goodput point moves with the curve that binds first.
+      </figcaption>
+    </figure>
+
+    <p>
+      Figure 2 is also how you measure goodput in practice.
+      You replay a workload at a fixed request rate, record P99 TTFT and TPOT, raise the rate, and repeat.
+      The goodput is the last rate where both P99 values are under their limits.
+      DistServe's placement search does this with a simulator and a binary search over rate.
+      Note that the answer depends on the workload: prompt and output length distributions decide where each wall is, so a goodput number without its workload is not a full result.
+    </p>
+
+    <h2 id="my-part">What I worked on</h2>
+    <p>
+      The DistServe dev code base I worked in runs a vLLM engine for prefill and a vLLM engine for decode, connected by a KV transfer pipe.
+      The existing entry point launched both engines together.
+      To try multi-node placements, the engines had to become separate servers that can live on separate machines, and we needed to know what the network between them could do.
+      My work went in three steps, each one a pull request.
+    </p>
+
+    <h3>1. Standalone prefill and decode servers</h3>
+    <p>
+      I added a standalone mode: a prefill daemon and a decode daemon, each an HTTP server at its own URL, plus a small orchestrator that splits each request across them.
+      The split is simple.
+      The orchestrator sends the prompt to the prefill server with <code>max_tokens = 1</code>, waits for the first streamed token, and then sends the request to the decode server with the remaining token budget and the first token attached.
+      The KV cache goes from prefill to decode through the KV transfer pipe, not through the orchestrator.
+    </p>
+    <pre><code class="language-python"># prefill: only produce the first token (this is the TTFT part)
+prefill_params = copy.deepcopy(params)
+prefill_params.max_tokens = 1
+...
+# decode: continue from the first token with the remaining budget
+decode_params.max_tokens = original_params.max_tokens - 1
+payload["first_token"] = first_token</code></pre>
+    <p>
+      This is the "orchestration" part: once each phase is a separate server with an address, a placement is just a choice of which URL runs where, and you can put the prefill and decode servers on any two machines without code changes.
+    </p>
+
+    <h3>2. Profile before you optimize</h3>
+    <p>
+      In the same pull request I swapped the NCCL send and receive in the KV pipe for a plain TCP communicator, so the two servers could run on separate rented machines on <a href="https://www.runpod.io/">RunPod</a>.
+      It is the most naive transport possible: copy the tensor to the CPU, turn it into bytes, send it over a socket, and copy it back to the GPU on the other side.
+      It even upcasts bf16 to fp32 first, because NumPy has no bfloat16, which doubles the bytes.
+      Then I wrote a profiler that times each hop (device to host, host to host, host to device) for payloads from 0 to 256 MiB.
+      Between two RunPod pods with RTX A4500 GPUs, the host-to-host hop measured about 69 MiB/s, while host-to-device ran at about 9.6 GiB/s.
+      The network was the bottleneck by more than two orders of magnitude.
+      I also ran it with an MI300X as the receiver, to check that the path works across vendors.
+    </p>
+    <p>
+      That pull request was closed without merging, but its numbers pointed straight at the next step: a better transport.
+    </p>
+
+    <h2 id="kv">Moving the KV cache</h2>
+    <p>
+      Disaggregation adds one cost that colocation does not have: after prefill, the KV cache of the prompt must move to the decode GPU.
+      Whether that cost is small or fatal depends only on two numbers, the KV cache size per request and the link bandwidth.
+    </p>
+    <p>
+      The KV cache size per token is
+    </p>
+    <p>\[ 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per value}. \]</p>
+    <p>
+      For <a href="https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B">DeepSeek-R1-Distill-Qwen-1.5B</a>, the model in the code base's examples, that is 2 &times; 28 &times; 2 &times; 128 &times; 2 bytes = 28 KiB per token in bf16.
+      This model has only 2 KV heads (grouped-query attention), so its cache is small.
+      A 1,024-token prompt needs 28 MiB.
+      For a large dense model the paper gives about 1.13 GB for a 512-token prompt on OPT-66B.
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>link (measured)</th><th class="num">bandwidth</th><th class="num">28 MiB prompt</th><th class="num">requests/s the link can carry</th></tr></thead>
+      <tbody>
+        <tr><td>TCP between RunPod pods, bf16</td><td class="num">69 MiB/s</td><td class="num">0.40 s</td><td class="num">2.5</td></tr>
+        <tr><td>same, upcast to fp32</td><td class="num">69 MiB/s</td><td class="num">0.81 s</td><td class="num">1.2</td></tr>
+        <tr><td>UCX over InfiniBand NDR, GH200</td><td class="num">45.8 GiB/s</td><td class="num">0.6 ms</td><td class="num">about 1,700</td></tr>
+      </tbody>
+    </table></div>
+    <p class="caption">
+      Napkin math from the measured bandwidths in my two pull requests, for 1,024-token prompts on the 1.5B model.
+      The two links were measured on different hardware, so this compares what I had in each setup, not TCP against UCX on equal terms.
+    </p>
+    <p>
+      The last column is the important one.
+      On the TCP link, the whole system can never serve more than about 2.5 such requests per second, no matter how many GPUs sit behind it, and each transfer alone costs twice the 200 ms TTFT budget.
+      The link, not the GPU, sets the goodput.
+      On InfiniBand the transfer is under a millisecond, which is invisible next to a 50 ms TPOT.
+      For the OPT-66B case from the paper, the same 45.8 GiB/s link needs about 23 ms per 512-token request, which is no longer invisible against a 50 ms TPOT.
+      This is why the paper insists on high-bandwidth links, and why its placement algorithm keeps the prefill and decode parts of the same layers on one node when cross-node bandwidth is low, so the transfer stays on NVLink.
+    </p>
+
+    <h2 id="ucx">UCX over InfiniBand</h2>
+    <p>
+      <a href="https://openucx.org/">UCX</a> is a communication library that picks the best transport it finds (InfiniBand verbs, shared memory, CUDA IPC, TCP) behind one API, and it can send directly from GPU memory.
+      Before touching the real cluster, I got the stock UCX client-server example running between two RunPod containers.
+      That took one trick: UCX's client opens connections from random ephemeral ports, but RunPod only forwards ports you expose in advance.
+      So I wrote a tiny <code>LD_PRELOAD</code> shim that overrides <code>bind()</code> and forces every IPv4 bind into the exposed port range:
+    </p>
+    <pre><code class="language-c">int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    ...
+    struct sockaddr_in new_addr = *(struct sockaddr_in *)addr;
+    new_addr.sin_port = htons(min_port + (rand() % (max_port - min_port + 1)));
+    orig_bind_type orig_bind = (orig_bind_type)dlsym(RTLD_NEXT, "bind");
+    return orig_bind(sockfd, (struct sockaddr *)&amp;new_addr, addrlen);
+}</code></pre>
+    <p>
+      That setup guide was my merged pull request; a lab member reproduced it on their side before it went in.
+      It is a hack with a known ceiling (a random port can collide), and it was only meant to unblock testing on rented containers.
+    </p>
+    <p>
+      Then I built the real communicator on GH200 nodes with InfiniBand NDR.
+      It is a small C library over UCX's tag API (<code>ucp_tag_send_nbx</code> and <code>ucp_tag_recv_nbx</code>), with a Python wrapper that passes the raw pointer of a PyTorch CUDA tensor.
+      The connection is set up once and reused for every send, so the per-transfer path is one call:
+    </p>
+    <pre><code class="language-python">def _run(self, tensor):
+    msg_len = tensor.numel() * tensor.element_size()
+    buf_ptr = c_void_p(tensor.data_ptr())
+    self._run_fn(self._handle, msg_len, buf_ptr)</code></pre>
+    <p>
+      The transports are set with <code>UCX_TLS=rc,cuda_copy,cuda_ipc,gdr_copy</code>, so the data goes from GPU memory to the InfiniBand adapter without a stop in a Python byte string.<!-- CONFIRM: that the GPUDirect RDMA path (not host staging) was the path UCX actually used on Vista. -->
+      Here are four back-to-back 10 GiB transfers between two GH200 nodes:
+    </p>
+
+    <div class="table-wrap"><table>
+      <thead><tr><th>iteration</th><th class="num">time for 10 GiB</th><th class="num">bandwidth</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td class="num">0.375 s</td><td class="num">26.7 GiB/s</td></tr>
+        <tr><td>2</td><td class="num">0.243 s</td><td class="num">41.2 GiB/s</td></tr>
+        <tr><td>3</td><td class="num">0.218 s</td><td class="num">45.8 GiB/s</td></tr>
+        <tr><td>4</td><td class="num">0.218 s</td><td class="num">45.8 GiB/s</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>
+      45.8 GiB/s is 49.2 GB/s.
+      An NDR port is 400 Gb/s, or 50 GB/s, so the steady state is within a few percent of line rate.
+      The first transfer is slower, and the README I wrote attributes it to caches warming up.
+      My best guess is UCX's memory registration cache: the first time UCX sees a buffer it must register (pin) it with the adapter, and later sends reuse that.
+      I did not profile this to confirm it.
+      Either way, the lesson for serving is to allocate KV transfer buffers once and reuse them, so this cost is paid at startup and not on a request's critical path.
+    </p>
+
+    <figure class="figure">
+      <svg class="fig" viewBox="0 0 640 250" role="img" aria-labelledby="f3t">
+        <title id="f3t">Two paths for the KV cache from the prefill node to the decode node</title>
+        <rect class="box" x="10" y="20" width="180" height="210" rx="8"/>
+        <rect class="box" x="450" y="20" width="180" height="210" rx="8"/>
+        <text x="22" y="40" style="font-weight:600">prefill node</text>
+        <text x="462" y="40" style="font-weight:600">decode node</text>
+        <rect class="pre" x="30" y="56" width="120" height="34" rx="4" style="opacity:.9"/>
+        <text x="44" y="78" style="fill:var(--bg)">KV cache (GPU)</text>
+        <rect class="dec" x="490" y="56" width="120" height="34" rx="4" style="opacity:.9"/>
+        <text x="504" y="78" style="fill:var(--bg)">KV cache (GPU)</text>
+        <rect class="box" x="30" y="170" width="120" height="30" rx="4"/>
+        <text x="62" y="190">host RAM</text>
+        <rect class="box" x="490" y="170" width="120" height="30" rx="4"/>
+        <text x="522" y="190">host RAM</text>
+        <rect class="box" x="140" y="112" width="40" height="30" rx="4"/>
+        <text x="146" y="131" style="font-size:11px">HCA</text>
+        <rect class="box" x="460" y="112" width="40" height="30" rx="4"/>
+        <text x="466" y="131" style="font-size:11px">HCA</text>
+        <path d="M150,82 Q170,95 160,112" style="fill:none;stroke:var(--accent);stroke-width:2"/>
+        <path d="M180,127 L460,127" style="fill:none;stroke:var(--accent);stroke-width:3"/>
+        <path d="M480,112 Q470,95 490,82" style="fill:none;stroke:var(--accent);stroke-width:2"/>
+        <text x="236" y="118" style="fill:var(--accent)">UCX over InfiniBand NDR</text>
+        <text class="m" x="250" y="146">45.8 GiB/s (GH200)</text>
+        <path d="M70,90 L70,170" style="fill:none;stroke:var(--danger);stroke-width:2;stroke-dasharray:4 3"/>
+        <path d="M150,195 L490,195" style="fill:none;stroke:var(--danger);stroke-width:2;stroke-dasharray:4 3"/>
+        <path d="M570,170 L570,90" style="fill:none;stroke:var(--danger);stroke-width:2;stroke-dasharray:4 3"/>
+        <text x="236" y="186" style="fill:var(--danger)">TCP socket (.cpu() then bytes)</text>
+        <text class="m" x="254" y="214">69 MiB/s (A4500, RunPod)</text>
+        <text class="m" x="76" y="134">D2H</text>
+        <text class="m" x="536" y="134">H2D</text>
+      </svg>
+      <figcaption class="caption">
+        Figure 3.
+        Dashed: the TCP path copies the KV cache to host memory, through a socket, and back to the GPU.
+        Solid: the UCX path hands the GPU buffer to the InfiniBand adapter (HCA) and the data lands in GPU memory on the other node.
+        The two bandwidths were measured on different machines; they show what each setup could carry, not a controlled comparison.
+      </figcaption>
+    </figure>
+
+    <h2 id="limits">What is not done</h2>
+    <p>
+      The UCX communicator lives in its own folder and is not wired into the vLLM KV pipe yet; that pull request is still open.
+      It moves one tensor per call, with one fixed tag, from one sender to one receiver.
+      A real KV path needs many concurrent transfers, a layout that matches vLLM's paged KV blocks, and overlap with compute, and I did not build those.
+      The ROCm build script exists but is untested.
+    </p>
+    <p>
+      The field has moved the same way since.
+      vLLM now has a <a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">disaggregated prefill</a> feature with pluggable KV connectors, and NVIDIA's <a href="https://github.com/ai-dynamo/nixl">NIXL</a> transfer library, which can use UCX as a backend, is one of them.
+      That matches what this work taught me: the hard part of disaggregation is not the scheduling idea, it is a fast, boring, reusable path for bytes between GPUs, and a goodput benchmark honest enough to show when that path is the bottleneck.
+    </p>
+  </article>
+</main>
+
+<!-- footer -->
+<footer class="site-footer"><div class="wrap">
+  <span>Shijie (Jacob) Wang</span>
+  <a href="https://github.com/shijiew555">GitHub</a>
+  <a href="https://www.linkedin.com/in/shijie-wang-62246a220">LinkedIn</a>
+  <a href="mailto:shijiew21@gmail.com">Email</a>
+</div></footer>
+<script src="../../assets/js/site.js"></script>
+<!-- /footer -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+<script>renderMathInElement(document.querySelector(".post"));</script>
+</body>
+</html>
