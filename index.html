@@ -51,11 +51,12 @@
       <p>ML systems will become easy to use, verifiable, and intent-based.</p>
       <p>Today, making a model fast on new hardware takes experts weeks of hand-written kernels, profiling, and tuning.
       Agents can now write kernels too.
-      But a kernel that passes a few tests is not a kernel you can trust: kernel benchmarks that rely on tests have accepted wrong kernels and rejected correct ones.</p>
+      But a kernel that passes a few tests is not a kernel you can trust: on KernelBench, <a href="https://pldi26.sigplan.org/details/page-2026-papers/4/The-Next-Frontier-for-AI-Generated-Kernels-Correctness">the test suite accepted buggy kernels and rejected correct ones</a>.</p>
       <p>I think the work of my generation of engineers is the layer between these two.
       We build abstractions that let you state intent (this model, this hardware, this latency target), autotuners that search for the fast version, and verifiers that check it is still correct.
       Hand-writing every kernel does not scale, and giving the keyboard to an agent is not safe to trust.
-      A system that searches and then checks can do both.</p>
+      Put the agent inside an abstraction where it can only change how a kernel runs, not what it computes, and then check the result.
+      That is a system that searches and then verifies.</p>
       <p class="muted">The long version, with sources: <a href="blog/intent-based-ml-systems/index.html">Search, then Verify</a>.</p>
     </div>
   </section>

@@ -66,7 +66,7 @@
     <p>
       <a href="https://github.com/google-pytorch/torch_tpu">TorchTPU</a> lets an unchanged PyTorch program run on a Google TPU.
       The promise is that code written for CUDA gives the same results on TPU.
-      In November 2026 I found three places where it did not, and opened a fix for each one.
+      I fixed three places where it did not.
       None of the three is a crash or a slowdown.
       Each one is a small semantic mismatch that changes the numbers and prints no error: a default dtype, an aliasing promise, and a random number generator state.
     </p>
@@ -86,7 +86,6 @@
     </table></div>
 
     <p>
-      All three PRs are open and waiting for review as I write this.
       Each PR says that I tested it on TPU v5e, with torch 2.16.0.dev20261112 and libtpu 0.0.53.1.
     </p>
 

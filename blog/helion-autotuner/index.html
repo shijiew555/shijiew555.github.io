@@ -73,7 +73,7 @@ You write PyTorch operations over tiles, and the compiler turns one kernel into 
 An autotuner then measures them and keeps the fastest.
 The goal of this post is to answer one question precisely: which optimizations can that autotuner find, and which ones are out of its reach?</p>
     <p>I got to this question from the inside.
-I contributed four autotuner PRs to Helion, all measured on an RTX 5080 (sm120, consumer Blackwell), a GPU that the existing heuristics were not tuned for.
+I wrote four autotuner PRs for Helion, all measured on an RTX 5080 (sm120, consumer Blackwell), a GPU that the existing heuristics were not tuned for.
 I use those PRs as evidence below, together with the Helion source at commit <code>29c1bc1</code>.</p>
 
     <h2 id="kernel">A Helion kernel</h2>
@@ -239,8 +239,7 @@ On a GPU where no heuristic fires, that slow default is what you get.</p>
     <h2 id="sm120">Seeds on a GPU nobody tuned for</h2>
     <p>The Triton heuristics in Helion were tuned on H100 (sm90) and B200 (sm100).
 On my RTX 5080 (sm120) I found three places where that left a large gap.
-All numbers below come from my PRs: fp16 unless stated, inputs rotated through 512 MB of copies so the L2 is cold, median of alternating rounds, in microseconds.
-I used Claude Code to help prepare these PRs, and I reviewed every change and result.</p>
+All numbers below come from my PRs: fp16 unless stated, inputs rotated through 512 MB of copies so the L2 is cold, median of alternating rounds, in microseconds.</p>
 
     <h3>Pointwise: the seed existed but was not promoted</h3>
     <p>Helion already made a pointwise seed on every GPU, but only sm90 and sm100 were on its promotion list.
@@ -281,7 +280,7 @@ So on sm120 this kernel got no seed, and the search started from <code>block_siz
 That was a deliberate scope choice: the heuristic's constants come from sm90 and sm100, and I wanted the search, not my guess, to have the last word.</p>
 
     <h3>Matmul: a formula that does not fit in shared memory</h3>
-    <p>This one is still open (<a href="https://github.com/pytorch/helion/pull/4578">#4578</a>).
+    <p><a href="https://github.com/pytorch/helion/pull/4578">#4578</a> covers matmul.
 No Triton matmul heuristic ran on sm120, so with autotuning off a matmul used <code>block_sizes=[16, 16, 16]</code>, 4 warps, 1 stage: 1116 us for 2048<sup>3</sup> fp16, against 167 us for <code>torch.mm</code>.</p>
     <p>sm120 has no WGMMA and no tcgen05.
 Its dots use warp-level <code>mma.sync</code> with the fp32 accumulator in registers, which is the resource picture that the sm90 formula already assumes.

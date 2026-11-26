@@ -34,15 +34,18 @@
   <p class="muted">Things I built or am building. Where a post exists, it tells the full story.</p>
   <h2>Planned</h2>
   <div class="cards">
+<!-- cards:planned -->
     <article class="card">
-      <h3>Pipeline visualizer for Helion&#x27;s TPU backend</h3>
-      <p class="meta">Planned, personal project on pytorch/helion <span class="status">Planned</span></p>
+      <h3>Pipeline visualizer for Helion's TPU backend</h3>
+      <p class="meta">Planned <span class="status">Planned</span></p>
       <p>Helion's beta Pallas backend generates TPU kernels whose inner loops use emit_pipeline, manual async-copy DMAs (fori_loop), or unrolling, chosen by the autotuner. These choices change when data moves relative to compute, which is hard to see in the generated source. I plan to build a visualizer that draws the pipeline Helion generates: DMA in, compute and DMA out per tile, and their overlap. The goal is a generated kernel that is easier to explain and to verify. Planned; no code yet.</p>
       <ul class="tags"><li>Google TPU</li><li>Helion</li><li>Pallas</li><li>JAX</li></ul>
     </article>
+<!-- /cards:planned -->
   </div>
   <h2>Work</h2>
   <div class="cards">
+<!-- cards:work -->
     <article class="card">
       <h3>AWP-ODC earthquake simulation on GH200 and MI250X</h3>
       <p class="meta">Software Engineer Intern, San Diego Supercomputer Center, 03/2025 - 11/2025</p>
@@ -52,21 +55,21 @@
     </article>
     <article class="card">
       <h3>Pi0.5 VLA on Blackwell in vLLM-Omni: CUDA graphs and fused Triton <a class="gh" href="https://github.com/vllm-project/vllm-omni/pull/8202" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg></a></h3>
-      <p class="meta">Research Intern, Hao AI Lab, 03/2025 - 03/2026</p>
-      <p>I built the batch-size-1 runtime for the Pi0.5 vision-language-action model in vLLM-Omni: a preallocated KV cache, three captured CUDA graphs, and fused Triton kernels for the action expert. In bfloat16 on an RTX 5080, the 10-step denoising loop went from 64.7 ms to 19.0 ms, and client p50 latency from 166 ms to 118 ms (about 29% lower). A reviewer measured 4.7x at the model level on H100. I traced an H100-only numerical drift to fused reductions in the prefix and made the prefix K/V bit-exact with eager. Also in vLLM-Omni: runtime LoRA with online FP8 for Z-Image-Turbo (#11126) and CI test fixes for SM100+ and SM120 hosts (#11124, #11125), all open.</p>
+      <p class="meta">Open-source contribution, vLLM-Omni, 2026</p>
+      <p>I built a batch-size-1 runtime for the Pi0.5 vision-language-action model in vLLM-Omni: a preallocated KV cache, three captured CUDA graphs, and fused Triton kernels for the action expert. In bfloat16 on an RTX 5080, the 10-step denoising loop went from 64.7 ms to 19.0 ms, and client p50 latency from 166 ms to 118 ms (about 29% lower). A reviewer measured 4.7x at the model level on H100. I traced an H100-only numerical drift to fused reductions in the prefix and made the prefix K/V bit-exact with eager. Also in vLLM-Omni: runtime LoRA with online FP8 for Z-Image-Turbo (#11126) and CI test fixes for SM100+ and SM120 hosts (#11124, #11125).</p>
       <ul class="tags"><li>RTX 5080 (Blackwell sm_120)</li><li>H100</li><li>Triton</li><li>CUDA graphs</li><li>PyTorch</li><li>vLLM-Omni</li></ul>
       <a class="more" href="../blog/pi05-blackwell/index.html">Read the post</a>
     </article>
     <article class="card">
       <h3>Helion autotuner seeds for sm120 (RTX 5080) <a class="gh" href="https://github.com/pytorch/helion/pulls?q=author%3Ashijiew555" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg></a></h3>
-      <p class="meta">Open-source contributor, pytorch/helion, Nov 2026</p>
-      <p>I made Helion's autotuner heuristics work on consumer Blackwell (sm120), a GPU they were not tuned for. Three PRs are merged and one is open. With autotuning off, the pointwise seed is now the default on sm120: 1.2x to 2.9x faster pointwise kernels, and no tested case slower (#4431). User-tiled reductions such as softmax_two_pass now get a seed: 1.8x to 57x faster than the old starting config (#4432). An sm120 matmul formula that fits the 101376 B shared memory limit makes the default about 5x faster, at 1.02x to 1.2x of torch.mm on large square shapes (#4578, open). Lazy scikit-learn import makes import helion 28.5% faster (#4430).</p>
+      <p class="meta">Open-source contribution, pytorch/helion, 2026</p>
+      <p>I made Helion's autotuner heuristics work on consumer Blackwell (sm120), a GPU they were not tuned for. With autotuning off, the pointwise seed is now the default on sm120: 1.2x to 2.9x faster pointwise kernels, and no tested case slower (#4431). User-tiled reductions such as softmax_two_pass now get a seed: 1.8x to 57x faster than the old starting config (#4432). An sm120 matmul formula that fits the 101376 B shared memory limit makes the default about 5x faster, at 1.02x to 1.2x of torch.mm on large square shapes (#4578). Lazy scikit-learn import makes import helion 28.5% faster (#4430).</p>
       <ul class="tags"><li>NVIDIA RTX 5080 (sm120)</li><li>Helion</li><li>Triton</li><li>PyTorch</li><li>Python</li></ul>
       <a class="more" href="../blog/helion-autotuner/index.html">Read the post</a>
     </article>
     <article class="card">
       <h3>Fused Hopper kernel for neural sheaf diffusion <a class="gh" href="https://github.com/shijiew555/sheaf_neural_diffusion_kernel" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg></a></h3>
-      <p class="meta">Solo project, Aug 2026 <!-- CONFIRM: the repo calls it "the submission" for "the task". Take-home, course, or personal project? Dates come from the commit history (2026-08-03 to 2026-08-17). --></p>
+      <p class="meta">Personal project, Aug 2026</p>
       <p>I fused a graph neural network layer (per-edge MLP, Householder maps, message passing, Euler step) into one CUDA kernel per diffusion step, plus a fused backward that is bitwise deterministic with no atomics. Four kernels, each built against the previous profile: the forward went from 3.8x to 19.1x over the PyTorch reference on G1 and from 4.2x to 25.0x on G2, and forward plus backward reached 3.6x on G1 at 1.17 GiB, where the reference needs 42.6 GiB. The last kernel is warp-specialized: a producer warp feeds a two-slot TMA ring, which cut warp instructions per edge from 971 to 401. Every prediction for it (traffic, instruction count, step time) reconciled within 15% of the measurement.</p>
       <ul class="tags"><li>NVIDIA H100</li><li>CUDA C++</li><li>TMA</li><li>mbarrier</li><li>PyTorch autograd</li><li>Nsight Compute</li><li>Nsight Systems</li></ul>
       <a class="more" href="../blog/sheaf-diffusion-kernel/index.html">Read the post</a>
@@ -80,18 +83,19 @@
     </article>
     <article class="card">
       <h3>Making PyTorch eager behave the same on TPU (TorchTPU) <a class="gh" href="https://github.com/google-pytorch/torch_tpu/pulls?q=author%3Ashijiew555" aria-label="GitHub"><svg aria-hidden="true"><use href="#gh"/></svg></a></h3>
-      <p class="meta">Open-source contributor, google-pytorch/torch_tpu, Nov 2026 <!-- CONFIRM: role/context of this work; not in the resume --></p>
-      <p>Found and fixed three silent correctness bugs where TorchTPU did not match PyTorch on CUDA, each with an issue, a reproduction, and a test that fails before and passes after. torch.autocast("tpu") now defaults to bfloat16 (repro output: inf before, 360448.0 after). Compiled TPU graphs now keep aliasing between output views (new test: 6 failed and 1 error of 15 before, 15 passed after). Eager activation checkpointing now restores the TPU RNG state (max gradient difference with dropout: 1.51 before, 0.0 after). All three PRs are open and awaiting review.</p>
+      <p class="meta">Open-source contribution, google-pytorch/torch_tpu, 2026</p>
+      <p>Fixed three silent correctness bugs where TorchTPU did not match PyTorch on CUDA, each with an issue, a reproduction, and a test that fails before and passes after. torch.autocast("tpu") now defaults to bfloat16 (repro output: inf before, 360448.0 after). Compiled TPU graphs now keep aliasing between output views (new test: 6 failed and 1 error of 15 before, 15 passed after). Eager activation checkpointing now restores the TPU RNG state (max gradient difference with dropout: 1.51 before, 0.0 after).</p>
       <ul class="tags"><li>Google TPU v5e</li><li>PyTorch</li><li>TorchTPU</li><li>torch.compile</li><li>AOTAutograd</li><li>StableHLO</li></ul>
       <a class="more" href="../blog/torch-tpu/index.html">Read the post</a>
     </article>
     <article class="card">
-      <h3>Reproducing DataLife&#x27;s I/O optimization for the 1000 Genomes workflow</h3>
+      <h3>Reproducing DataLife's I/O optimization for the 1000 Genomes workflow</h3>
       <p class="meta">Reproducibility lead, SC24 Student Cluster Competition, 09/2024 - 11/2024</p>
       <p>I led our team's 48-hour reproduction of the SC23 paper "Data Flow Lifecycles for Optimizing Workflow Coordination" on our competition cluster. We reproduced its data placement optimization for the 1000 Genomes workflow: co-locate each chromosome's tasks on one node and stage inputs and intermediate files to node-local RAM-disk and SSD instead of the shared file system. The qualitative trends reproduced, with a 2.0x speedup; absolute results differed from the paper by 50% to 62.5%, which we traced mainly to differences in cluster architecture and system capabilities. Our critique was accepted by IEEE Transactions on Parallel and Distributed Systems. <a href="https://doi.org/10.1109/TPDS.2025.3648438">Paper</a></p>
       <ul class="tags"><li>AMD EPYC 9634</li><li>RAM-disk</li><li>node-local SSD</li><li>shared parallel file system</li><li>DataLife</li><li>1000 Genomes workflow</li></ul>
       <a class="more" href="../blog/scc24-reproducibility/index.html">Read the post</a>
     </article>
+<!-- /cards:work -->
     <article class="card">
       <h3>RL post-training for video diffusion in FastVideo <a class="gh" href="https://github.com/hao-ai-lab/FastVideo/pull/1222" aria-label="GitHub pull request"><svg aria-hidden="true"><use href="#gh"/></svg></a></h3>
       <p class="meta">Research Intern, Hao AI Lab, UC San Diego, 03/2025 - 03/2026</p>

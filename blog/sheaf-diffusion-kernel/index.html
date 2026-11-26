@@ -58,7 +58,7 @@
       <strong>Contents</strong>
       <ol>
         <li><a href="#what">What the layer computes</a></li>
-        <li><a href="#rules">The gates</a></li>
+        <li><a href="#rules">The targets</a></li>
         <li><a href="#baseline">Profiling the reference</a></li>
         <li><a href="#k1">Kernel 1: fuse, and predict the traffic</a></li>
         <li><a href="#k2">Kernel 2: a bitwise-deterministic backward</a></li>
@@ -74,7 +74,6 @@
     In this post I walk through four CUDA kernels I wrote for one layer of a graph neural network, a neural sheaf diffusion layer, on an NVIDIA H100.
     The first fused kernel ran the forward pass 3.8x faster than the PyTorch reference on the smaller benchmark graph.
     The fourth ran it 25.0x faster on the larger one.
-    <!-- CONFIRM: the repo calls this "the submission" and "the task", with a fixed harness and gates. Was it a take-home, a course assignment, or a personal project? Add one sentence of context here. -->
     </p>
     <p>
     The speedup is not the point I want to make.
@@ -127,9 +126,9 @@
     That detail decides most of what follows.
     </p>
 
-    <h2 id="rules">The gates</h2>
+    <h2 id="rules">The targets</h2>
     <p>
-    A fixed harness (<code>bench.py</code>) checks the kernel on power-law graphs.
+    I worked against a fixed set of gates, checked by <code>bench.py</code> on power-law graphs.
     G1 has 200,000 nodes, G2 has 1M nodes and 16.85M directed edges, and G3 has 4M nodes.
     To pass, a kernel must:
     </p>

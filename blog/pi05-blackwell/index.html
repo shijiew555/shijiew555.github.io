@@ -13,6 +13,8 @@
 <script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
 <style>
 .post svg.diagram { width: 100%; height: auto; display: block; }
+.post .svg-scroll { overflow-x: auto; }
+@media (max-width: 520px) { .post .svg-scroll svg.diagram { min-width: 560px; } }
 .post svg.diagram text { font-family: var(--f-mono, "IBM Plex Mono", monospace); fill: var(--fg); }
 .post svg.diagram .muted { fill: var(--muted); }
 .post svg.diagram .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
@@ -113,7 +115,7 @@ In the vLLM-Omni implementation, one request (<code>sample_actions</code>) has t
     </ol>
 
     <figure class="figure">
-      <svg class="diagram" viewBox="0 0 640 250" role="img" aria-labelledby="f1t">
+      <div class="svg-scroll"><svg class="diagram" viewBox="0 0 640 250" role="img" aria-labelledby="f1t">
         <title id="f1t">The three regions of one Pi0.5 request: prefix embedding, prefix forward that fills the KV cache, and ten denoising steps that read it.</title>
         <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--muted)"/></marker></defs>
         <rect class="box" x="10" y="40" width="170" height="70" rx="6"/>
@@ -137,7 +139,7 @@ In the vLLM-Omni implementation, one request (<code>sample_actions</code>) has t
         <text x="470" y="212" text-anchor="middle" font-size="12" class="muted">reads</text>
         <text x="10" y="24" font-size="12" class="muted">one request = one 50 x 32 action chunk</text>
         <text x="630" y="240" text-anchor="end" font-size="12" class="muted">each box = one captured CUDA graph</text>
-      </svg>
+      </svg></div>
       <figcaption class="caption">
 One request in three regions.
 The prefix runs once.
@@ -181,14 +183,14 @@ When halving the GPU work does not change the time, the GPU is not what you are 
 A napkin bound makes the same point.
 One denoising step has to read the expert's weights at least once.
 The projection and MLP weights are about 311M parameters, so about 0.62 GB in bfloat16.
-At the RTX 5080's 960 GB/s<!-- CONFIRM: RTX 5080 memory bandwidth 960 GB/s (NVIDIA spec) --> that is roughly 0.65 ms per step.
+At the RTX 5080's <a href="https://www.nvidia.com/en-us/geforce/graphics-cards/compare/">960 GB/s</a> that is roughly 0.65 ms per step.
 The eager step takes 6.5 ms, ten times the bound.
 The rest is the host: Python dispatching each op, PyTorch building each kernel launch, and the GPU sitting idle between short kernels.
 This is the classic small-batch decode problem, and it is why the denoising loop is the region worth attacking.
     </p>
 
     <figure class="figure">
-      <svg class="diagram" viewBox="0 0 640 210" role="img" aria-labelledby="f2t">
+      <div class="svg-scroll"><svg class="diagram" viewBox="0 0 640 210" role="img" aria-labelledby="f2t">
         <title id="f2t">Schematic timeline. Eager: the CPU launches many small kernels one by one and the GPU idles between them. Graph replay: one launch, and fewer fused kernels run back to back.</title>
         <text x="10" y="24" font-size="13">eager step</text>
         <text x="10" y="54" font-size="12" class="muted">CPU</text>
@@ -237,7 +239,7 @@ This is the classic small-batch decode problem, and it is why the denoising loop
         <rect x="213" y="168" width="26" height="18" rx="2" class="gpu"/>
         <rect x="240" y="168" width="14" height="18" rx="2" class="gpu"/>
         <text x="262" y="182" font-size="12" class="muted">... x 18 layers</text>
-      </svg>
+      </svg></div>
       <div class="legend"><span><i class="cpu"></i>CPU: Python + kernel launch</span><span><i class="gpu"></i>GPU: kernel running</span></div>
       <figcaption class="caption">
 Schematic, not a trace.
@@ -268,7 +270,7 @@ Each denoising step overwrites the suffix slots in place and attends over one co
     </p>
 
     <figure class="figure">
-      <svg class="diagram" viewBox="0 0 640 120" role="img" aria-labelledby="f3t">
+      <div class="svg-scroll"><svg class="diagram" viewBox="0 0 640 120" role="img" aria-labelledby="f3t">
         <title id="f3t">KV cache layout per layer: prefix slots written once, suffix slots of 50 tokens overwritten by each denoising step.</title>
         <text x="10" y="20" font-size="13">one layer of Pi05KVCache (token axis)</text>
         <rect x="10" y="34" width="540" height="34" class="pre"/>
@@ -278,7 +280,7 @@ Each denoising step overwrites the suffix slots in place and attends over one co
         <text x="280" y="90" text-anchor="middle" font-size="12" class="muted">written once by the prefix forward</text>
         <text x="630" y="90" text-anchor="end" font-size="12" class="muted">50 tokens,</text>
         <text x="630" y="106" text-anchor="end" font-size="12" class="muted">rewritten each step</text>
-      </svg>
+      </svg></div>
       <figcaption class="caption">
 The step attends over the whole row as one view.
 No concatenation, and the addresses never change, which is what replay needs.
@@ -460,7 +462,6 @@ A contributor has since added a shared-memory stage cap so the same kernels run 
 
     <h2 id="next">What is left</h2>
     <p>
-The PR is open and under review as of this writing.
 After the denoising loop, the profile is dominated by the prefix: the reviewer's Nsight trace on H100 put 78% of GPU kernel time in prefix embedding and prefix forward.
 The obvious next steps are there.
 The vision tower in bfloat16 is the reviewer's separate precision work.
