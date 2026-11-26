@@ -67,7 +67,7 @@
         <li><a href="#solver">What the solver computes</a></li>
         <li><a href="#split">Splitting the earth across GPUs</a></li>
         <li><a href="#napkin">Napkin math for one time step</a></li>
-        <li><a href="#kernels">The kernel side: fusion</a></li>
+        <li><a href="#kernels">The kernel side: the stress update</a></li>
         <li><a href="#comm">The communication side: GPU-aware MPI and compression</a></li>
         <li><a href="#results">Results on Frontier and Vista</a></li>
         <li><a href="#stalls">Stalls that are not bandwidth</a></li>
@@ -82,10 +82,9 @@
       This post explains where the time goes in a code like this, and what helped.
     </p>
     <p>
-      The headline numbers: fused CUDA kernels lowered overall kernel time by 30%, and GPU-Direct MPI with on-the-fly compression lowered communication time by 25%.<!-- CONFIRM: for the 30% and 25%, which solver version (linear, topography, Iwan), which node count, and which tool measured them (Nsight Systems, TAU, timers)? -->
-      I also ran production-scale simulations on 512 GH200 nodes on Vista.<!-- CONFIRM: which solver and scenario ran on 512 nodes? -->
-      Most of the evidence below comes from our poster at the MVAPICH User Group meeting (MUG '25), <a href="https://mug.mvapich.cse.ohio-state.edu/static/media/mug/presentations/25/Poster-Enhancing-Earthquake-Simulation.pdf">"Enhancing Earthquake Simulation Performance and Efficiency Through GPU-Aware Memory Management and Compression Using MVAPICH"</a>, by Shuzheng Zhang, me, Akash Palla, and Yifeng Cui.
-      It was team work, so I say "we" for the poster results.<!-- CONFIRM: which parts of the poster were Jacob's own work (for example, the Vista GH200 CUDA-aware and ZFP runs) and which were teammates' (for example, the Frontier HIP port)? -->
+      The headline numbers: fused CUDA kernels lowered overall kernel time by 30%, and GPU-Direct MPI with on-the-fly compression lowered communication time by 25%.
+      I also ran production-scale simulations on 512 GH200 nodes on Vista.
+      The measured scaling data below comes from our poster at the MVAPICH User Group meeting (MUG '25), <a href="https://mug.mvapich.cse.ohio-state.edu/static/media/mug/presentations/25/Poster-Enhancing-Earthquake-Simulation.pdf">"Enhancing Earthquake Simulation Performance and Efficiency Through GPU-Aware Memory Management and Compression Using MVAPICH"</a>, by Shuzheng Zhang, me, Akash Palla, and Yifeng Cui.
     </p>
     <p>
       The production code is not open source, so I cannot show it.
@@ -258,7 +257,7 @@ dstrqc_H(...);                                // stress, (nxt+4, nyt+4, nzt)</co
     <p>
       Two things follow.
       First, with no overlap, the exchange is about 5 to 6 ms on top of a step of at least 33 ms, roughly 15% of the step.
-      That is the same order as the parallel efficiency loss we measured: 81.8% at 256 nodes for the native code.
+      That is the same order as the parallel efficiency loss in the poster: 81.8% at 256 nodes for the native code.
       Second, on GH200, the host-staging trips (about 1.2 ms) are small compared to the wire (about 5.3 ms).
       So removing the host trips should help a little on Vista, and making the messages smaller should help more.
       That is exactly what the poster data show, which I come back to <a href="#results">below</a>.
@@ -269,39 +268,138 @@ dstrqc_H(...);                                // stress, (nxt+4, nyt+4, nzt)</co
       The bottleneck is bytes, not flops.
     </p>
 
-    <h2 id="kernels">The kernel side: fusion</h2>
+    <h2 id="kernels">The kernel side: the stress update</h2>
     <p>
-      I started with Nsight profiles.
-      They pointed to three problems: low occupancy, warp divergence, and high memory usage.
-      The public code shows where problems like these come from.
-      The boundary kernels (<code>dvelcy</code>, <code>update_boundary_y</code>) work on thin slabs only 4 planes deep, which are too small to fill the GPU, and <code>addsrc_cu</code> launches one thread per source point.
-      The open-source launchers also run each phase as a separate kernel on a single stream (<code>dvelcy</code> twice, <code>dvelcx</code>, <code>update_boundary_y</code>, <code>dstrqc</code>, <code>addsrc_cu</code>), so every launch is another full pass over its arrays and another trip through DRAM.
+      Nsight profiles pointed to three problems: low occupancy, warp divergence, and high memory usage.
+      The stress update is the heaviest kernel in the step, and my fusion work was primarily on it.
+      This section walks through the public stress kernel, <code>dstrqc</code>, to show what that work is and where the standard GPU optimizations apply.
+    </p>
+
+    <h3>What the stress update does</h3>
+    <p>
+      For each cell, <code>dstrqc</code> does four things:
+    </p>
+    <ol>
+      <li>Average the material properties onto the staggered positions: 8-point averages of <code>lam</code>, <code>mu</code>, <code>qp</code>, <code>qs</code>, plus 2-point averages for the shear moduli.</li>
+      <li>Compute the velocity gradients with the 4th-order stencil, from <code>u1</code>, <code>v1</code>, <code>w1</code>.</li>
+      <li>Update the 6 stress components and the 6 memory variables <code>r1</code> to <code>r6</code> that model attenuation.</li>
+      <li>Apply the free-surface condition on the top planes of the model.</li>
+    </ol>
+    <p>
+      Here is a trimmed piece of it, the normal stress <code>xx</code> and its memory variable:
+    </p>
+<pre><code class="language-cpp">// awp-odc-os, src/kernel.cu (open-source version), dstrqc, trimmed
+xl  = 8.0/(  lam[pos]     + lam[pos_ip1] + lam[pos_jm1] + lam[pos_ijk]
+           + lam[pos_km1] + lam[pos_ik1] + lam[pos_jk1] + lam[pos_ijk1] );
+// ... same 8-point pattern for mu, qp, qs ...
+vs1 = d_c1*(u1_ip1 - f_u1)        + d_c2*(u1_ip2      - u1_im1);       // du/dx
+vs2 = d_c1*(f_v1   - v1[pos_jm1]) + d_c2*(v1[pos_jp1] - v1[pos_jm2]);  // dv/dy
+vs3 = d_c1*(f_w1   - w1[pos_km1]) + d_c2*(w1[pos_kp1] - w1[pos_km2]);  // dw/dz
+tmp = xl*(vs1+vs2+vs3);
+a1  = qpa*(vs1+vs2+vs3);
+tmp = tmp + d_DT*a1;
+f_r     = r1[pos];
+xx[pos] = (xx[pos] + tmp - xm*(vs2+vs3) + vx1*f_r)*f_dcrj;
+r1[pos] = f_vx2*f_r - h*(vs2+vs3) + a1;</code></pre>
+    <p>
+      Count the arrays.
+      Per cell, the kernel reads 3 velocity components, 4 material arrays, 2 attenuation weights, 6 stress components, and 6 memory variables: 21 arrays.
+      It writes 12 (6 stress, 6 memory).
+      That is at least 33 floats, or 132 bytes, of DRAM traffic per cell per step, for a few dozen flops.
+      The velocity kernel touches about 13 arrays.
+      So the stress update moves well over twice as many bytes as the velocity update, and in a memory-bound code, bytes are time.
+    </p>
+
+    <h3>Why fusion cuts DRAM traffic</h3>
+    <p>
+      The rule for a memory-bound kernel is simple: every time a value goes to DRAM and comes back, you pay for it.
+      When the stress work is split across passes, each pass re-reads the inputs it shares with the others (the velocity field and its stencil neighbors, the material averages), and any intermediate result goes out to DRAM and comes back.
+      In the public code you can see the split even within one step: the overlapped loop (commented out) launches <code>dstrqc</code> three times, once for the interior and once for each edge strip, each with its own launch and its own trip through memory.
+      A fused stress kernel does all the work for a cell in one pass: load the inputs once, keep intermediates in registers, write each output once.
+      I fused the stress-update path this way.
+    </p>
+
+    <figure class="figure">
+      <svg viewBox="0 0 680 325" role="img" aria-labelledby="fig-fuse-t fig-fuse-d">
+        <title id="fig-fuse-t">Stress update memory traffic, unfused vs fused (schematic)</title>
+        <desc id="fig-fuse-d">Top: two passes over the grid. Pass 1 reads velocity and material data from DRAM and writes an intermediate back to DRAM. Pass 2 reads the intermediate, velocity again, stress and memory variables, then writes stress and memory variables. Bottom: one fused pass reads each input once, keeps the intermediate in registers, and writes stress and memory variables once.</desc>
+        <defs>
+          <marker id="awp-arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" style="fill: var(--fg)"/>
+          </marker>
+        </defs>
+        <text x="10" y="22" class="lab">split into passes</text>
+        <rect x="10" y="34" width="660" height="26" rx="3" class="seg-copy"/>
+        <text x="340" y="52" class="small" text-anchor="middle">DRAM (HBM)</text>
+        <rect x="100" y="112" width="160" height="34" rx="3" class="seg-compute"/><text x="180" y="134" class="small" text-anchor="middle">pass 1</text>
+        <rect x="420" y="112" width="160" height="34" rx="3" class="seg-compute"/><text x="500" y="134" class="small" text-anchor="middle">pass 2</text>
+        <path d="M130,62 L130,110" style="stroke: var(--fg); fill: none; marker-end: url(#awp-arrow2)" stroke-width="1.5"/><text x="124" y="92" class="small" text-anchor="end">u v w, material</text>
+        <path d="M240,110 L240,62" style="stroke: var(--danger); fill: none; marker-end: url(#awp-arrow2)" stroke-width="2"/><text x="246" y="102" class="small">intermediate</text>
+        <path d="M440,62 L440,110" style="stroke: var(--danger); fill: none; marker-end: url(#awp-arrow2)" stroke-width="2"/><text x="434" y="80" class="small" text-anchor="end">intermediate, u v w again</text>
+        <path d="M500,62 L500,110" style="stroke: var(--fg); fill: none; marker-end: url(#awp-arrow2)" stroke-width="1.5"/><path d="M560,110 L560,62" style="stroke: var(--fg); fill: none; marker-end: url(#awp-arrow2)" stroke-width="1.5"/><text x="566" y="92" class="small">stress, r</text>
+        <text x="10" y="192" class="lab">fused</text>
+        <rect x="10" y="204" width="660" height="26" rx="3" class="seg-copy"/>
+        <text x="340" y="222" class="small" text-anchor="middle">DRAM (HBM)</text>
+        <rect x="200" y="282" width="280" height="34" rx="3" class="seg-compute"/><text x="340" y="304" class="small" text-anchor="middle">one pass, intermediate in registers</text>
+        <path d="M230,232 L230,280" style="stroke: var(--fg); fill: none; marker-end: url(#awp-arrow2)" stroke-width="1.5"/><text x="224" y="262" class="small" text-anchor="end">u v w, material, stress, r (once)</text>
+        <path d="M450,280 L450,232" style="stroke: var(--fg); fill: none; marker-end: url(#awp-arrow2)" stroke-width="1.5"/><text x="456" y="262" class="small">stress, r (once)</text>
+      </svg>
+      <figcaption class="caption">
+        Schematic, not measured.
+        Each arrow between DRAM and a pass costs bandwidth.
+        The red arrows (an intermediate written out and read back, and inputs read a second time) are the traffic that fusion removes.
+      </figcaption>
+    </figure>
+
+    <h3>Coalescing, divergence, and overlap</h3>
+    <p>
+      Fusion was the largest change, but I also applied the standard GPU optimizations.
+      The public stress kernel shows where each one applies.
     </p>
     <p>
-      Fusion attacks the DRAM traffic directly.
-      When two kernels read the same arrays, one fused kernel reads them once and keeps the shared values in registers or shared memory.
-      It also removes launch gaps and lets a thin boundary slab share a launch with a large interior region, which helps occupancy.
-      I architected fused CUDA kernels along these lines, and they lowered overall kernel time by 30%, with better occupancy, better DRAM throughput, and lower memory usage.<!-- CONFIRM: which kernels were fused (for example, boundary velocity + interior velocity, or source injection into stress), on which solver version, and on which GPU? Add before/after Nsight numbers for occupancy or DRAM throughput if available. -->
+      <strong>Coalesced memory access.</strong>
+      Arrays are laid out with z (<code>k</code>) as the contiguous index, and the kernel maps <code>k</code> to <code>threadIdx.x</code> (<code>k = blockIdx.x*BLOCK_SIZE_Z + threadIdx.x + align</code>).
+      So the 32 threads of a warp read 32 neighboring floats, 128 bytes, in one transaction.
+      The <code>align</code> padding of 32 floats keeps each z-line starting on a 128-byte boundary.
+      Every access in the kernel has to keep this pattern; one array indexed the wrong way turns one transaction into 32.
     </p>
     <p>
-      There is a hard limit on how far fusion can go here.
+      <strong>Branch divergence.</strong>
+      The free-surface condition lives inside the main loop as <code>if(k == d_nzt+align-1)</code>, <code>else if(k == d_nzt+align-2)</code>, and so on.
+      Only a few threads near the top of the model take these branches, but every warp that contains one of them runs both paths.
+      There are also rank-dependent checks such as <code>if(g_i&lt;NX)</code>.
+      Removing divergence means keeping boundary-only work away from the warps that do the bulk update.
+    </p>
+    <p>
+      <strong>Overlapping memory access with compute.</strong>
+      Each thread walks down the <code>i</code> axis and keeps a rolling window of neighbors in registers (<code>u1_ip2 = u1_ip1; u1_ip1 = f_u1; ...; u1_im1 = u1[pos_im1];</code>).
+      This reuses values, and it also allows pipelining: the load for the next plane can be issued before the math on the current plane, so the memory latency hides behind compute instead of stalling the warp.
+    </p>
+    <p>
+      Together, these changes lowered overall kernel time by 30%, with better occupancy, better DRAM throughput, and lower memory usage.
+    </p>
+
+    <h3>The limit of fusion</h3>
+    <p>
       You cannot fuse the velocity update and the stress update into one pass over the grid.
       Stress at a cell needs the <em>new</em> velocity at its neighbors, including neighbors that live on another GPU and arrive only after the halo exchange.
       So the step has a true global dependency in the middle, and the communication sits right on it.
       That is why the second half of the work was about the network.
     </p>
     <p>
-      Fusion also made correctness harder to keep.
+      Kernel changes also made correctness harder to keep.
       AWP-ODC has several solver versions (linear, topography, nonlinear Iwan), and a change in one kernel must give the same wave field as before.
       I used CUDA-GDB to find illegal memory accesses and to track down numerical differences between implementations.
       With a staggered grid, an off-by-one index usually does not crash.
       It shifts a field by half a cell, and the result looks plausible but is wrong.
-      So a speedup only counted after the output matched the reference implementation.<!-- CONFIRM: how did Jacob compare outputs (for example, seismograms or checkpoint values from the CHKFILE), and with what tolerance? -->
     </p>
 
     <h2 id="comm">The communication side: GPU-aware MPI and compression</h2>
     <p>
-      The host-staged exchange in the public code exists because, for a long time, MPI libraries could only send from host memory.
+      Every step ends its velocity update with a point-to-point halo exchange: each GPU sends its edge planes to its neighbors with <code>MPI_Isend</code> and receives theirs with <code>MPI_Irecv</code>.
+      In the public code, every one of those messages goes through host memory.
+      GPU-Direct MPI was one of the most significant optimizations, because it lowered the time of this per-step point-to-point exchange.
+      The host-staged exchange exists because, for a long time, MPI libraries could only send from host memory.
       Modern MPI libraries such as <a href="https://mvapich.cse.ohio-state.edu/">MVAPICH</a> are <em>GPU-aware</em>: you pass a device pointer to <code>MPI_Isend</code>, and the library moves the data, using GPU-Direct RDMA (GDR) so the network card reads GPU memory directly.
       The change in the application is small.
       Here is the host-staged send in the public code next to a sketch of the GPU-aware form (the sketch is mine, for illustration, not the production code):
@@ -319,7 +417,7 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
       Then we turned on on-the-fly compression in MVAPICH-Plus 4.0.
       The library compresses each large GPU message with <a href="https://github.com/LLNL/zfp">ZFP</a> before it goes on the wire, and decompresses it on the receiving GPU (Zhou et al., "Designing High-Performance MPI Libraries with On-the-fly Compression for Modern GPU Clusters", IPDPS 2021).
       The application code does not change.
-      ZFP is lossy, so it is not free: we checked that the simulation output was still correct with compression on.<!-- CONFIRM: which ZFP mode and rate were used, and how correctness was checked (for example, seismogram comparison against the uncompressed run, and what tolerance)? -->
+      ZFP is lossy, so it is not free; the poster reports that we verified the correctness of the simulation with compression on.
     </p>
 
     <figure class="figure">
@@ -366,7 +464,6 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
       With <em>r</em> = 2, the compressor must run faster than 4 times the wire.
       On a 50 GB/s link that is 200 GB/s, a demanding target that is only realistic for large messages.
       On a faster link, or with small messages where fixed costs dominate, it may not pay off.
-      Both cases show up in the data.
     </p>
 
     <h2 id="results">Results on Frontier and Vista</h2>
@@ -456,7 +553,6 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
       The HIP-aware efficiency column is lower than native because its 8-node baseline point is unusually strong (17.1% gain, against 13% at 32 nodes).
       We also tried ZFP on Frontier at smaller node counts and found no gain over GDR alone.
       The poster explains this by Frontier's NIC bandwidth (up to 800 Gb/s per node): the wire is fast enough that compressing and decompressing costs more than it saves.
-      I also suspect message size: 600 &times; 560 &times; 200 cells per node is split across 8 GCDs, so each halo message is much smaller than on Vista, and the fixed costs of compression weigh more.<!-- CONFIRM: is this message-size explanation something Jacob believes or tested? Remove if not. -->
     </p>
 
     <p>
@@ -486,13 +582,12 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
       Compression is the opposite case.
       On Vista the wire (400 Gb/s per GPU) is the slow part of the exchange, so shrinking the bytes pays, and GDR + ZFP raises parallel efficiency at 64 nodes from 87.1% to 93.6%, a gain of 8.8%.
       The gain drops to 1.0% at 256 nodes.
-      The poster does not explain that drop.<!-- CONFIRM: does Jacob know why the ZFP gain drops at 256 nodes (for example, network topology, rack boundaries, or a different bottleneck at scale)? If yes, add it here. -->
     </p>
 
     <p>
       <strong>Vista, GH200, nonlinear Iwan solver.</strong>
       The poster lists the per-GPU size as "45 &times; 45 &times; 80, 128, 192".
-      The Iwan solver models nonlinear soil behavior, so it does far more work per cell, and communication is a smaller share of each step.
+      The Iwan solver models nonlinear soil behavior.
       Selected rows:
     </p>
     <div class="table-wrap"><table>
@@ -507,7 +602,6 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
     </table></div>
     <p>
       Here GDR gives a steady 3.4% to 4.1%, and ZFP adds nothing on top.
-      With small subdomains, the halos are small, so there is little for compression to save.
       Parallel efficiency stays near 92% out to 256 nodes for all three variants.
     </p>
 
@@ -521,8 +615,8 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
       The fix is to remove the collective, or to balance the work in front of it.
     </p>
     <p>
-      This kind of finding, along with insufficient compute-communication overlap like the two hard sync points in the loop above, is what I worked on when profiling the MPI side.
-      Together with GPU-aware MPI and compression, it lowered communication time by 25%.<!-- CONFIRM: which specific collective or sync stalls did Jacob remove or restructure, and was the 25% measured with or without these changes? -->
+      Profiling the MPI side for collective bottlenecks, synchronization stalls, and missing compute-communication overlap (like the two hard sync points in the loop above) was part of my work.
+      Together with GPU-Direct MPI and compression on the per-step halo exchange, this lowered communication time by 25%.
     </p>
 
     <h2 id="lessons">What I take from it</h2>
@@ -538,7 +632,7 @@ MPI_Isend(d_send_L, count, MPI_FLOAT, rank_L, tag, MCW, &amp;request[n]);</code>
     </p>
     <p>
       <strong>Compression is a bandwidth trade, not a free win.</strong>
-      It helped where the wire was the slow part and the messages were large (linear solver on Vista), and did nothing where the wire was fast (Frontier) or the messages were small (Iwan).
+      It helped where the wire was the slow part and the messages were large (linear solver on Vista), and did nothing on Frontier, where the wire was fast, or on the Iwan solver.
     </p>
     <p>
       <strong>"MPI time" in a profile is often waiting.</strong>

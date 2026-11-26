@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Goodput, not throughput: splitting prefill and decode - Shijie (Jacob) Wang</title>
-<meta name="description" content="Why LLM serving should be measured as goodput under a latency SLO, why prefill and decode fight on one GPU, and what it takes to move the KV cache between them.">
+<title>Moving the KV cache: from TCP to UCX over InfiniBand - Shijie (Jacob) Wang</title>
+<meta name="description" content="What it costs to move the KV cache between prefill and decode GPUs in disaggregated LLM serving, from TCP between cloud pods to UCX over InfiniBand on GH200.">
 <link rel="icon" href="../../assets/img/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,7 +19,6 @@
 .post svg.fig .pre { fill: var(--warm); }
 .post svg.fig .dec { fill: var(--accent); }
 .post svg.fig .ax { stroke: var(--muted); stroke-width: 1; fill: none; }
-.post svg.fig .slo { stroke: var(--danger); stroke-width: 1.2; stroke-dasharray: 5 4; fill: none; }
 .post svg.fig .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.2; }
 .post svg.fig .arrow { stroke: var(--fg); stroke-width: 1.4; fill: none; }
 .post .katex-display { overflow-x: auto; overflow-y: hidden; }
@@ -45,66 +44,41 @@
   <article class="post">
     <header class="post-head">
       <p><a class="home" href="../index.html">&larr; all posts</a></p>
-      <h1>Goodput, not throughput: splitting prefill and decode</h1>
+      <h1>Moving the KV cache: from TCP to UCX over InfiniBand</h1>
       <time datetime="2026-11-25">2026-11-25</time>
     </header>
 
     <nav class="toc" aria-label="Contents">
       <strong>Contents</strong>
       <ol>
-        <li><a href="#two-phases">Two phases, two latencies</a></li>
-        <li><a href="#interference">Why the phases fight on one GPU</a></li>
-        <li><a href="#goodput">Goodput under an SLO</a></li>
-        <li><a href="#my-part">What I worked on</a></li>
-        <li><a href="#kv">Moving the KV cache</a></li>
-        <li><a href="#ucx">UCX over InfiniBand</a></li>
+        <li><a href="#why">Why disaggregation needs a fast KV path</a></li>
+        <li><a href="#cost">The cost model</a></li>
+        <li><a href="#tcp">Baseline: TCP between rented pods</a></li>
+        <li><a href="#ucx">UCX over InfiniBand on GH200</a></li>
+        <li><a href="#together">Putting the numbers together</a></li>
         <li><a href="#limits">What is not done</a></li>
       </ol>
     </nav>
 
     <p>
-      This post explains one idea: an LLM server should be judged by how many requests per second it can serve while still meeting its latency targets, not by how many tokens per second it can push.
-      That number is called goodput.
-      Once you measure goodput, a design that looks wasteful starts to make sense: run the prompt phase (prefill) and the token-by-token phase (decode) on different GPUs, and ship the KV cache between them.
-    </p>
-    <p>
-      I worked on this at <a href="https://hao-ai-lab.github.io/">Hao AI Lab</a> at UC San Diego, on the DistServe code base, which builds disaggregated serving on top of vLLM.
-      With orchestration and profiling tools, we increased vLLM serving throughput by 2.3x at a P99 SLO of 200 ms TTFT and 50 ms TPOT.<!-- CONFIRM: model, GPU type and count, workload/dataset, and baseline configuration behind the 2.3x; also whether "throughput" here is requests/s and whether Jacob ran this measurement himself. -->
-      My own code was mostly the plumbing under that number: running prefill and decode as separate servers, profiling how fast data moves between nodes, and a UCX communicator that moves GPU tensors over InfiniBand at close to line rate.
-      The concepts come from the DistServe paper (<a href="https://arxiv.org/abs/2401.09670">Zhong et al., OSDI '24</a>).
+      This post is about one problem: moving the KV cache from a prefill GPU to a decode GPU on another node, fast enough that nobody notices.
+      In disaggregated LLM serving, that transfer is the one cost the design adds, and the link it runs on can quietly cap the whole system.
+      I worked on this part of DistServe at Hao AI Lab in 2025.
+      I started with a naive TCP path between rented cloud pods, profiled every hop, and then wrote a UCX communicator that moves PyTorch GPU tensors between GH200 nodes over InfiniBand at close to line rate.
     </p>
 
-    <h2 id="two-phases">Two phases, two latencies</h2>
+    <h2 id="why">Why disaggregation needs a fast KV path</h2>
     <p>
       An LLM request runs in two phases.
-      Prefill reads the whole prompt in one forward pass, writes the key and value tensors for every prompt token into the KV cache, and produces the first output token.
-      Decode then produces one token per forward pass, and each pass reads the full KV cache so far.
+      Prefill reads the whole prompt in one compute-bound forward pass, fills the KV cache, and produces the first token.
+      Decode then makes one token per step, and each step is bound by memory bandwidth.
+      Users feel the phases as two latencies: TTFT (time to first token) and TPOT (time per output token).
     </p>
     <p>
-      The two phases stress the GPU in opposite ways.
-      Prefill processes hundreds or thousands of tokens at once, so its matrix multiplies are large and it is compute-bound.
-      Decode processes one new token per request, so each step loads all the weights and the KV cache to do very little math, and it is memory-bandwidth-bound.
-      Decode only gets efficient when many requests are batched together.
-    </p>
-    <p>
-      Users feel the two phases as two different latencies, and the DistServe paper defines an SLO for each:
-    </p>
-    <ul>
-      <li><strong>TTFT</strong>, time to first token: how long until the answer starts. This is the queueing time plus the prefill time.</li>
-      <li><strong>TPOT</strong>, time per output token: the average time between later tokens of one request. This sets how fast the text streams.</li>
-    </ul>
-    <p>
-      The total latency of a request is TTFT plus TPOT times the number of generated tokens.
-      A chatbot wants a short TTFT and a TPOT faster than people read.
-      A summarizer can wait longer for the first token.
-      The SLO in my work was strict on both: 200 ms TTFT and 50 ms TPOT, at P99.
-    </p>
-
-    <h2 id="interference">Why the phases fight on one GPU</h2>
-    <p>
-      A normal vLLM deployment runs both phases on the same GPUs and mixes them in one continuous batch.
-      That is good for raw utilization, but it couples the two latencies.
-      Figure 1 shows the problem on a timeline.
+      When one GPU runs both phases, they interfere: a long prefill stalls every running decode step, so TPOT spikes, and holding prefills back makes TTFT grow.
+      The <a href="https://arxiv.org/abs/2401.09670">DistServe paper</a> (Zhong et al., OSDI '24) argues for judging a server by <strong>goodput</strong>: the highest request rate at which a target share of requests still meets both the TTFT and the TPOT limits.
+      By that measure, putting prefill and decode on separate GPUs wins.
+      In the paper's example, a 13B model on A100s goes from about 1.6 to 3.3 requests per second per GPU.
     </p>
 
     <figure class="figure">
@@ -156,189 +130,81 @@
     </figure>
 
     <p>
-      The interference goes both ways.
-      Adding a prefill to a decode batch makes that step much slower, so TPOT goes up.
-      Holding prefills back to protect TPOT makes new requests wait, so TTFT goes up.
-      Chunked prefill (split the prompt into pieces and mix the pieces into decode steps) softens the spikes, but the paper points out that it reloads the KV cache of earlier chunks for every new chunk, and it still makes the two phases share one batch.
-    </p>
-    <p>
-      There is a second, quieter coupling: both phases must use the same GPUs and the same parallelism plan.
-      Prefill wants more tensor parallelism to cut its latency.
-      Decode wants a big batch and enough memory for KV cache.
-      On shared GPUs you pick one plan for both, and you usually overprovision to meet the tighter of the two SLOs.
-    </p>
-    <p>
-      The paper puts numbers on this with a 13B model on one A100 and a synthetic workload (512 input tokens, 64 output tokens).
-      Colocated, the GPU can serve about 1.6 requests per second within the SLOs.
-      A GPU that only does prefill can serve 5.6 rps, and a GPU that only does decode can serve 10 rps.
-      So two prefill GPUs plus one decode GPU serve about 10 rps in total, or 3.3 rps per GPU: 2.1x more than colocation, with no new kernels.
+      The catch is the arrows in Figure 1.
+      Every request's KV cache must cross from the prefill GPU to the decode GPU before decode can start, so the transfer sits on every request's critical path.
+      The paper gives the scale: a 512-token request on OPT-66B has about 1.13 GB of KV cache, so 10 requests per second need about 90 Gbps just to hide the transfer.
+      If the link is slow, disaggregation trades one bottleneck for a worse one.
     </p>
 
-    <h2 id="goodput">Goodput under an SLO</h2>
+    <h2 id="cost">The cost model</h2>
     <p>
-      That last comparison is in requests per second <em>per GPU, within the SLO</em>.
-      This is the metric the whole design is built around, so it is worth being precise.
-    </p>
-    <div class="note">
-      <strong>Goodput</strong> is the highest request rate a system can sustain while a target fraction of requests (the SLO attainment target) meets both the TTFT and the TPOT limits.
-      <strong>Per-GPU goodput</strong> divides that rate by the number of GPUs used.
-    </div>
-    <p>
-      Throughput asks "how much work can this GPU do?".
-      Goodput asks "how much work can this GPU do that a user would accept?".
-      The difference matters because the easiest way to raise throughput is to batch more, and batching more is exactly what breaks TPOT.
-      A server can report more tokens per second and still be worse, if one request in ten now streams too slowly.
-    </p>
-    <p>
-      The percentile is part of the definition.
-      The paper mostly uses 90% attainment.
-      The SLO in my work was P99: 99 out of 100 requests must have TTFT at most 200 ms and TPOT at most 50 ms.
-      P99 is much harder than the mean, because the tail is where interference lives: the unlucky request whose decode step shared a batch with a long prefill.
-    </p>
-    <p>
-      Why does latency collapse so suddenly as load goes up?
-      The paper models the prefill phase as an M/D/1 queue: requests arrive at random at rate \(R\), and each prefill takes a fixed time \(D\).
-      Then the average TTFT is
-    </p>
-    <p>\[ \text{TTFT}_{\text{avg}} = D + \frac{R D^2}{2(1 - R D)}. \]</p>
-    <p>
-      The first term is the work itself.
-      The second term is time in the queue, and it goes to infinity as utilization \(RD\) approaches 1.
-      This is why latency curves look flat and then turn up like a wall, and why goodput is the point just before the wall.
-      Disaggregation does not make \(D\) smaller.
-      It removes decode work from the prefill queue and prefill work from the decode steps, so each wall moves to the right.
-    </p>
-
-    <figure class="figure">
-      <svg class="fig" viewBox="0 0 640 262" role="img" aria-labelledby="f2t">
-        <title id="f2t">Illustration: P99 TTFT and TPOT, divided by their SLO, as request rate grows</title>
-        <path class="ax" d="M40,200 L280,200 M40,200 L40,15"/>
-        <path class="ax" d="M370,200 L610,200 M370,200 L370,15"/>
-        <path class="slo" d="M40,110 L280,110"/>
-        <path class="slo" d="M370,110 L610,110"/>
-        <text class="m" x="2" y="114">SLO</text>
-        <text class="m" x="22" y="204">0</text>
-        <text class="m" x="352" y="204">0</text>
-        <path d="M40.0,173.0 L64.0,169.0 L88.0,163.4 L112.0,154.6 L125.3,147.3 L136.0,139.2 L144.0,131.2 L152.0,120.5 L157.3,111.1 L162.7,99.1 L168.0,83.0 L173.3,60.5 L176.0,45.5 L178.7,26.8 L181.4,15.5" style="fill:none;stroke:var(--warm);stroke-width:2"/>
-        <path d="M40.0,159.5 L64.0,156.8 L88.0,152.3 L104.0,147.2 L117.3,139.9 L125.3,132.9 L130.7,126.1 L136.0,116.3 L138.7,109.5 L141.3,100.9 L144.0,89.3 L146.7,73.1 L149.3,48.8 L152.0,15.5" style="fill:none;stroke:var(--accent);stroke-width:2"/>
-        <path d="M370.0,177.5 L410.0,174.2 L450.0,169.3 L490.0,161.6 L516.7,153.4 L538.0,143.1 L554.0,131.5 L564.7,120.4 L572.7,109.1 L580.7,93.9 L586.0,80.3 L591.4,62.6 L596.7,38.4 L602.0,15.5" style="fill:none;stroke:var(--warm);stroke-width:2"/>
-        <path d="M370.0,173.0 L410.0,170.0 L450.0,165.4 L490.0,157.0 L514.0,147.9 L530.0,137.8 L543.4,124.3 L551.4,111.8 L556.7,100.3 L562.0,84.6 L567.4,62.0 L572.7,26.4 L575.4,15.5" style="fill:none;stroke:var(--accent);stroke-width:2"/>
-        <path d="M138.5,110 L138.5,200" style="stroke:var(--fg);stroke-width:1;stroke-dasharray:2 3"/>
-        <path d="M552.3,110 L552.3,200" style="stroke:var(--fg);stroke-width:1;stroke-dasharray:2 3"/>
-        <circle cx="138.5" cy="110" r="4" style="fill:var(--fg)"/>
-        <circle cx="552.3" cy="110" r="4" style="fill:var(--fg)"/>
-        <text x="146" y="190">goodput</text>
-        <text x="482" y="190">goodput</text>
-        <text x="40" y="222" style="font-weight:600">Colocated</text>
-        <text class="m" x="40" y="238">TPOT hits the SLO first</text>
-        <text x="370" y="222" style="font-weight:600">Disaggregated</text>
-        <text class="m" x="370" y="238">both walls move right</text>
-        <text class="m" x="200" y="214">rate per GPU &#8594;</text>
-        <text class="m" x="530" y="214">rate per GPU &#8594;</text>
-        <rect x="200" y="22" width="14" height="3" style="fill:var(--warm)"/><text class="m" x="218" y="27">P99 TTFT / SLO</text>
-        <rect x="200" y="40" width="14" height="3" style="fill:var(--accent)"/><text class="m" x="218" y="45">P99 TPOT / SLO</text>
-        <text class="m" x="40" y="256">Illustration of the concept, not measured data.</text>
-      </svg>
-      <figcaption class="caption">
-        Figure 2 (illustration).
-        Each curve is a P99 latency divided by its SLO limit, so the dashed line at 1.0 is the SLO for both.
-        Goodput is the highest rate where both curves are still under the line.
-        In the colocated system, interference makes TPOT hit the line first, long before the GPU is "full".
-        Splitting the phases moves both curves to the right, and the goodput point moves with the curve that binds first.
-      </figcaption>
-    </figure>
-
-    <p>
-      Figure 2 is also how you measure goodput in practice.
-      You replay a workload at a fixed request rate, record P99 TTFT and TPOT, raise the rate, and repeat.
-      The goodput is the last rate where both P99 values are under their limits.
-      DistServe's placement search does this with a simulator and a binary search over rate.
-      Note that the answer depends on the workload: prompt and output length distributions decide where each wall is, so a goodput number without its workload is not a full result.
-    </p>
-
-    <h2 id="my-part">What I worked on</h2>
-    <p>
-      The DistServe dev code base I worked in runs a vLLM engine for prefill and a vLLM engine for decode, connected by a KV transfer pipe.
-      The existing entry point launched both engines together.
-      To try multi-node placements, the engines had to become separate servers that can live on separate machines, and we needed to know what the network between them could do.
-      My work went in three steps, each one a pull request.
-    </p>
-
-    <h3>1. Standalone prefill and decode servers</h3>
-    <p>
-      I added a standalone mode: a prefill daemon and a decode daemon, each an HTTP server at its own URL, plus a small orchestrator that splits each request across them.
-      The split is simple.
-      The orchestrator sends the prompt to the prefill server with <code>max_tokens = 1</code>, waits for the first streamed token, and then sends the request to the decode server with the remaining token budget and the first token attached.
-      The KV cache goes from prefill to decode through the KV transfer pipe, not through the orchestrator.
-    </p>
-    <pre><code class="language-python"># prefill: only produce the first token (this is the TTFT part)
-prefill_params = copy.deepcopy(params)
-prefill_params.max_tokens = 1
-...
-# decode: continue from the first token with the remaining budget
-decode_params.max_tokens = original_params.max_tokens - 1
-payload["first_token"] = first_token</code></pre>
-    <p>
-      This is the "orchestration" part: once each phase is a separate server with an address, a placement is just a choice of which URL runs where, and you can put the prefill and decode servers on any two machines without code changes.
-    </p>
-
-    <h3>2. Profile before you optimize</h3>
-    <p>
-      In the same pull request I swapped the NCCL send and receive in the KV pipe for a plain TCP communicator, so the two servers could run on separate rented machines on <a href="https://www.runpod.io/">RunPod</a>.
-      It is the most naive transport possible: copy the tensor to the CPU, turn it into bytes, send it over a socket, and copy it back to the GPU on the other side.
-      It even upcasts bf16 to fp32 first, because NumPy has no bfloat16, which doubles the bytes.
-      Then I wrote a profiler that times each hop (device to host, host to host, host to device) for payloads from 0 to 256 MiB.
-      Between two RunPod pods with RTX A4500 GPUs, the host-to-host hop measured about 69 MiB/s, while host-to-device ran at about 9.6 GiB/s.
-      The network was the bottleneck by more than two orders of magnitude.
-      I also ran it with an MI300X as the receiver, to check that the path works across vendors.
-    </p>
-    <p>
-      That pull request was closed without merging, but its numbers pointed straight at the next step: a better transport.
-    </p>
-
-    <h2 id="kv">Moving the KV cache</h2>
-    <p>
-      Disaggregation adds one cost that colocation does not have: after prefill, the KV cache of the prompt must move to the decode GPU.
-      Whether that cost is small or fatal depends only on two numbers, the KV cache size per request and the link bandwidth.
-    </p>
-    <p>
+      Two numbers decide everything: bytes per request and link bandwidth.
       The KV cache size per token is
     </p>
-    <p>\[ 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per value}. \]</p>
+    <p>\[ \text{bytes per token} = 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per value}, \]</p>
     <p>
+      where the 2 counts keys and values.
       For <a href="https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B">DeepSeek-R1-Distill-Qwen-1.5B</a>, the model in the code base's examples, that is 2 &times; 28 &times; 2 &times; 128 &times; 2 bytes = 28 KiB per token in bf16.
-      This model has only 2 KV heads (grouped-query attention), so its cache is small.
-      A 1,024-token prompt needs 28 MiB.
-      For a large dense model the paper gives about 1.13 GB for a 512-token prompt on OPT-66B.
+      This model has only 2 KV heads (grouped-query attention), so its cache is small: a 1,024-token prompt needs 28 MiB.
+    </p>
+    <p>
+      From that, two limits follow for a link with bandwidth \(B\):
+    </p>
+    <ul>
+      <li>Each transfer adds at least \( \text{bytes per request} / B \) of latency to that request.</li>
+      <li>The whole system can never serve more than \( B / \text{bytes per request} \) requests per second, no matter how many GPUs it has.</li>
+    </ul>
+    <p>
+      The second limit is the one that hurts.
+      It is a hard ceiling on goodput that no scheduler can fix.
     </p>
 
+    <h2 id="tcp">Baseline: TCP between rented pods</h2>
+    <p>
+      The DistServe dev code base I worked in runs one vLLM engine for prefill and one for decode, with a KV transfer pipe between them.
+      To put the two engines on different machines, I first added a standalone mode: a prefill server and a decode server, each at its own URL, and a small orchestrator that sends the prompt to the prefill server with <code>max_tokens = 1</code>, then hands the request and the first token to the decode server.
+    </p>
+    <p>
+      For the transfer itself I swapped the NCCL send and receive in the KV pipe for a plain TCP communicator, so the servers could run on separate pods on <a href="https://www.runpod.io/">RunPod</a>.
+      It is the most naive path possible: copy the tensor to the CPU, turn it into bytes, send it through a socket, and copy it back to the GPU on the other side.
+      It even upcasts bf16 to fp32 first, because NumPy has no bfloat16, which doubles the bytes on the wire.
+    </p>
+    <pre><code class="language-python">tensor_cpu = tensor.cpu()
+if tensor_cpu.dtype == torch.bfloat16:
+    tensor_cpu = tensor_cpu.to(torch.float32)   # NumPy has no bf16
+data = tensor_cpu.numpy().tobytes()
+size_bytes = len(data).to_bytes(8, byteorder='big')
+self.socket.sendall(size_bytes + data)</code></pre>
+    <p>
+      Then I wrote a profiler that times each hop separately (device to host on the sender, host to host over TCP, host to device on the receiver) for payloads from 0 to 256 MiB.
+      Between two RunPod pods with RTX A4500 GPUs:
+    </p>
     <div class="table-wrap"><table>
-      <thead><tr><th>link (measured)</th><th class="num">bandwidth</th><th class="num">28 MiB prompt</th><th class="num">requests/s the link can carry</th></tr></thead>
+      <thead><tr><th>hop</th><th class="num">bandwidth</th></tr></thead>
       <tbody>
-        <tr><td>TCP between RunPod pods, bf16</td><td class="num">69 MiB/s</td><td class="num">0.40 s</td><td class="num">2.5</td></tr>
-        <tr><td>same, upcast to fp32</td><td class="num">69 MiB/s</td><td class="num">0.81 s</td><td class="num">1.2</td></tr>
-        <tr><td>UCX over InfiniBand NDR, GH200</td><td class="num">45.8 GiB/s</td><td class="num">0.6 ms</td><td class="num">about 1,700</td></tr>
+        <tr><td>host to host (TCP)</td><td class="num">69 MiB/s</td></tr>
+        <tr><td>device to host (sender)</td><td class="num">463 MiB/s</td></tr>
+        <tr><td>host to device (receiver)</td><td class="num">9,817 MiB/s</td></tr>
       </tbody>
     </table></div>
     <p class="caption">
-      Napkin math from the measured bandwidths in my two pull requests, for 1,024-token prompts on the 1.5B model.
-      The two links were measured on different hardware, so this compares what I had in each setup, not TCP against UCX on equal terms.
+      Measured with my profiler, averaged over payloads of 16 MiB and up.
+      The device-to-host number includes the NumPy conversion, not only the PCIe copy.
     </p>
     <p>
-      The last column is the important one.
-      On the TCP link, the whole system can never serve more than about 2.5 such requests per second, no matter how many GPUs sit behind it, and each transfer alone costs twice the 200 ms TTFT budget.
-      The link, not the GPU, sets the goodput.
-      On InfiniBand the transfer is under a millisecond, which is invisible next to a 50 ms TPOT.
-      For the OPT-66B case from the paper, the same 45.8 GiB/s link needs about 23 ms per 512-token request, which is no longer invisible against a 50 ms TPOT.
-      This is why the paper insists on high-bandwidth links, and why its placement algorithm keeps the prefill and decode parts of the same layers on one node when cross-node bandwidth is low, so the transfer stays on NVLink.
+      The network hop was slower than the host-to-device copy by more than 100x.
+      Above 128 MiB the TCP time also stopped growing linearly and jumped, from about 2 s at 128 MiB to over 6 s at 160 MiB.
+      I also ran the same profiler with an MI300X as the receiver, to check that the path works across GPU vendors.
+      That pull request was closed without merging, but its numbers made the next step obvious: a real transport.
     </p>
 
-    <h2 id="ucx">UCX over InfiniBand</h2>
+    <h3>Getting UCX through a container's port mapping</h3>
     <p>
-      <a href="https://openucx.org/">UCX</a> is a communication library that picks the best transport it finds (InfiniBand verbs, shared memory, CUDA IPC, TCP) behind one API, and it can send directly from GPU memory.
-      Before touching the real cluster, I got the stock UCX client-server example running between two RunPod containers.
-      That took one trick: UCX's client opens connections from random ephemeral ports, but RunPod only forwards ports you expose in advance.
-      So I wrote a tiny <code>LD_PRELOAD</code> shim that overrides <code>bind()</code> and forces every IPv4 bind into the exposed port range:
+      <a href="https://openucx.org/">UCX</a> is a communication library that picks the best transport it finds (InfiniBand verbs, shared memory, CUDA IPC, TCP) behind one API, and it understands GPU memory.
+      Before moving to a real cluster, I got the stock UCX client-server example running between two RunPod containers.
+      That needed one trick.
+      The UCX client opens connections from random ephemeral ports, but RunPod only forwards ports you expose in advance.
+      So I wrote a small <code>LD_PRELOAD</code> library that overrides <code>bind()</code> and moves every IPv4 bind into the exposed port range, read from environment variables:
     </p>
     <pre><code class="language-c">int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     ...
@@ -348,21 +214,25 @@ payload["first_token"] = first_token</code></pre>
     return orig_bind(sockfd, (struct sockaddr *)&amp;new_addr, addrlen);
 }</code></pre>
     <p>
-      That setup guide was my merged pull request; a lab member reproduced it on their side before it went in.
-      It is a hack with a known ceiling (a random port can collide), and it was only meant to unblock testing on rented containers.
+           That setup guide was my merged pull request, and a lab member reproduced it on their side before it went in.
+      It is a hack with a known ceiling: a random port can collide with one already in use.
+      It was only meant to unblock testing on rented containers, and it did.
     </p>
+
+    <h2 id="ucx">UCX over InfiniBand on GH200</h2>
     <p>
-      Then I built the real communicator on GH200 nodes with InfiniBand NDR.
-      It is a small C library over UCX's tag API (<code>ucp_tag_send_nbx</code> and <code>ucp_tag_recv_nbx</code>), with a Python wrapper that passes the raw pointer of a PyTorch CUDA tensor.
-      The connection is set up once and reused for every send, so the per-transfer path is one call:
+      Then I built the real communicator on two GH200 nodes connected by InfiniBand NDR.
+      It is a small C library over UCX's tag API (<code>ucp_tag_send_nbx</code> and <code>ucp_tag_recv_nbx</code>), plus a Python class that passes the raw pointer of a PyTorch CUDA tensor through <code>ctypes</code>.
+      The UCX context, worker, and endpoint are created once and reused for every send, so the per-transfer path is one call:
     </p>
     <pre><code class="language-python">def _run(self, tensor):
     msg_len = tensor.numel() * tensor.element_size()
     buf_ptr = c_void_p(tensor.data_ptr())
     self._run_fn(self._handle, msg_len, buf_ptr)</code></pre>
     <p>
-      The transports are set with <code>UCX_TLS=rc,cuda_copy,cuda_ipc,gdr_copy</code>, so the data goes from GPU memory to the InfiniBand adapter without a stop in a Python byte string.<!-- CONFIRM: that the GPUDirect RDMA path (not host staging) was the path UCX actually used on Vista. -->
-      Here are four back-to-back 10 GiB transfers between two GH200 nodes:
+      There is no copy into a Python byte string and no explicit staging buffer.
+      The run scripts enable the transports <code>UCX_TLS=rc,cuda_copy,cuda_ipc,gdr_copy</code>, and UCX decides how to move the CUDA buffer.
+      Here are four back-to-back 10 GiB transfers:
     </p>
 
     <div class="table-wrap"><table>
@@ -377,11 +247,43 @@ payload["first_token"] = first_token</code></pre>
 
     <p>
       45.8 GiB/s is 49.2 GB/s.
-      An NDR port is 400 Gb/s, or 50 GB/s, so the steady state is within a few percent of line rate.
-      The first transfer is slower, and the README I wrote attributes it to caches warming up.
-      My best guess is UCX's memory registration cache: the first time UCX sees a buffer it must register (pin) it with the adapter, and later sends reuse that.
-      I did not profile this to confirm it.
-      Either way, the lesson for serving is to allocate KV transfer buffers once and reuse them, so this cost is paid at startup and not on a request's critical path.
+      An NDR port runs at 400 Gb/s, or 50 GB/s, so the steady state is within a few percent of line rate.
+    </p>
+    <p>
+      What the pull request does not show is which path UCX took inside each node.
+      The code never registers memory itself (no <code>ucp_mem_map</code>), it does not log the protocol UCX selected, and I did not profile it.
+      So I can say the tensors were CUDA memory on both ends and the link ran near line rate, but not whether the bytes went straight from GPU memory to the adapter (GPUDirect RDMA) or UCX staged them through host memory.
+      On GH200, where the CPU and GPU share a fast coherent link, both are plausible at this bandwidth.
+    </p>
+    <p>
+      The first transfer is also slower.
+      My README attributes it to caches warming up.
+      My best guess is UCX's internal memory registration cache, which registers a buffer with the adapter the first time it sees it, but I did not profile this either.
+      The practical lesson is the same: allocate KV transfer buffers once and reuse them, so this cost lands at startup and not on a request's critical path.
+    </p>
+
+    <h2 id="together">Putting the numbers together</h2>
+    <p>
+      Now apply the cost model to a 1,024-token prompt on the 1.5B model (28 MiB of KV cache):
+    </p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>link (measured)</th><th class="num">bandwidth</th><th class="num">per 28 MiB</th><th class="num">max req/s</th></tr></thead>
+      <tbody>
+        <tr><td>TCP between RunPod pods, bf16</td><td class="num">69 MiB/s</td><td class="num">0.40 s</td><td class="num">2.5</td></tr>
+        <tr><td>same, upcast to fp32</td><td class="num">69 MiB/s</td><td class="num">0.81 s</td><td class="num">1.2</td></tr>
+        <tr><td>UCX over InfiniBand NDR, GH200</td><td class="num">45.8 GiB/s</td><td class="num">0.6 ms</td><td class="num">about 1,700</td></tr>
+      </tbody>
+    </table></div>
+    <p class="caption">
+      Napkin math from my measured bandwidths.
+      The two links were measured on different hardware, so this compares what each setup could carry, not TCP against UCX on equal terms.
+    </p>
+    <p>
+      On the TCP link the whole system tops out at about 2.5 such requests per second, and one transfer alone takes longer than a typical TTFT target.
+      The link, not the GPU, sets the goodput.
+      On InfiniBand the same transfer takes under a millisecond, which disappears next to a decode step.
+      But the margin depends on the model: the paper's 1.13 GB OPT-66B request would take about 23 ms on the same 45.8 GiB/s link, which is a real slice of a tens-of-milliseconds TPOT budget.
+      This is why the paper's placement algorithm keeps the prefill and decode parts of the same layers on one node when cross-node bandwidth is low, so the transfer stays on NVLink.
     </p>
 
     <figure class="figure">
@@ -417,10 +319,10 @@ payload["first_token"] = first_token</code></pre>
         <text class="m" x="536" y="134">H2D</text>
       </svg>
       <figcaption class="caption">
-        Figure 3.
+        Figure 2.
         Dashed: the TCP path copies the KV cache to host memory, through a socket, and back to the GPU.
-        Solid: the UCX path hands the GPU buffer to the InfiniBand adapter (HCA) and the data lands in GPU memory on the other node.
-        The two bandwidths were measured on different machines; they show what each setup could carry, not a controlled comparison.
+        Solid: the UCX path hands the CUDA buffer to UCX, which drives the InfiniBand adapter (HCA); my logs do not show whether it read GPU memory directly or staged through host memory.
+        The two bandwidths were measured on different machines.
       </figcaption>
     </figure>
 
@@ -428,13 +330,15 @@ payload["first_token"] = first_token</code></pre>
     <p>
       The UCX communicator lives in its own folder and is not wired into the vLLM KV pipe yet; that pull request is still open.
       It moves one tensor per call, with one fixed tag, from one sender to one receiver.
-      A real KV path needs many concurrent transfers, a layout that matches vLLM's paged KV blocks, and overlap with compute, and I did not build those.
+      A real KV path needs many concurrent transfers, a layout that matches vLLM's paged KV blocks, overlap with compute, and a check of which UCX protocol is actually used.
+      I did not build those.
       The ROCm build script exists but is untested.
     </p>
     <p>
       The field has moved the same way since.
       vLLM now has a <a href="https://docs.vllm.ai/en/latest/features/disagg_prefill.html">disaggregated prefill</a> feature with pluggable KV connectors, and NVIDIA's <a href="https://github.com/ai-dynamo/nixl">NIXL</a> transfer library, which can use UCX as a backend, is one of them.
-      That matches what this work taught me: the hard part of disaggregation is not the scheduling idea, it is a fast, boring, reusable path for bytes between GPUs, and a goodput benchmark honest enough to show when that path is the bottleneck.
+      That matches what this work taught me: the hard part of disaggregation is not the scheduling idea.
+      It is a fast, boring, reusable path for bytes between GPUs, and a profile honest enough to show when that path is the bottleneck.
     </p>
   </article>
 </main>

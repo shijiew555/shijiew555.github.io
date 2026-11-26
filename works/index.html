@@ -49,7 +49,7 @@
     <article class="card">
       <h3>AWP-ODC earthquake simulation on GH200 and MI250X</h3>
       <p class="meta">Software Engineer Intern, San Diego Supercomputer Center, 03/2025 - 11/2025</p>
-      <p>I optimized AWP-ODC, a 3D finite-difference earthquake simulation, on TACC Vista (GH200) and OLCF Frontier (MI250X). I profiled with Nsight and built fused CUDA stencil kernels that lowered overall kernel time by 30%. I integrated GPU-Direct MPI with on-the-fly ZFP compression and removed sync stalls, which lowered communication time by 25%. I deployed and benchmarked production-scale runs on 512 GH200 nodes, and co-authored a MUG '25 poster on the results.</p>
+      <p>I optimized AWP-ODC, a 3D finite-difference earthquake simulation, on TACC Vista (GH200) and OLCF Frontier (MI250X). I profiled with Nsight and fused the stress-update kernel, with coalesced access, less branch divergence, and memory-compute pipelining, which lowered overall kernel time by 30%. I integrated GPU-Direct MPI with on-the-fly ZFP compression for the per-step halo exchange, which lowered communication time by 25%. I deployed and benchmarked production-scale runs on 512 GH200 nodes, and co-authored a MUG '25 poster on the results.</p>
       <ul class="tags"><li>NVIDIA GH200</li><li>AMD MI250X</li><li>CUDA</li><li>HIP</li><li>MPI</li><li>MVAPICH-Plus</li><li>GPU-Direct RDMA</li></ul>
       <a class="more" href="../blog/awp-odc-earthquake/index.html">Read the post</a>
     </article>
@@ -75,10 +75,10 @@
       <a class="more" href="../blog/sheaf-diffusion-kernel/index.html">Read the post</a>
     </article>
     <article class="card">
-      <h3>DistServe: disaggregated prefill and decode serving</h3>
-      <p class="meta">Research Intern, Hao AI Lab (UC San Diego), 2025</p>
-      <p>Contributed to DistServe, which runs LLM prefill and decode on separate GPUs, using orchestration and profiling tools to increase vLLM serving throughput 2.3x at a P99 SLO of 200 ms TTFT and 50 ms TPOT. Built a standalone mode that runs prefill and decode as separate vLLM servers, and profiled every hop of cross-node KV transfer. Wrote a UCX communicator in C with a Python wrapper that moves PyTorch GPU tensors between GH200 nodes over InfiniBand at 45.8 GiB/s, close to NDR line rate.</p>
-      <ul class="tags"><li>NVIDIA GH200</li><li>RTX A4500</li><li>AMD MI300X</li><li>InfiniBand NDR</li><li>UCX</li><li>vLLM</li><li>PyTorch</li></ul>
+      <h3>KV cache transfer for disaggregated LLM serving</h3>
+      <p class="meta">Research Intern, Hao AI Lab, 2025</p>
+      <p>Moved prefill and decode into separate vLLM servers and built a TCP KV transfer path between cloud pods, then profiled every hop: the 69 MiB/s network hop was more than 100x slower than host-to-device copies. Wrote an LD_PRELOAD bind() shim so UCX could connect through container port mapping. Built a UCX communicator in C with a Python wrapper that sends PyTorch CUDA tensors between GH200 nodes over InfiniBand NDR at 45.8 GiB/s, within a few percent of line rate.</p>
+      <ul class="tags"><li>NVIDIA GH200</li><li>InfiniBand NDR</li><li>RTX A4500</li><li>AMD MI300X</li><li>UCX</li><li>vLLM</li><li>PyTorch</li></ul>
       <a class="more" href="../blog/distserve/index.html">Read the post</a>
     </article>
     <article class="card">
