@@ -1,2 +1,4 @@
 reference/
-.claude/settings.local.json
+.claude/
+CLAUDE.md
+docs/
